@@ -251,7 +251,7 @@
   import ArrowCounterClockwiseIcon from 'phosphor-svelte/lib/ArrowCounterClockwiseIcon';
   import ArrowLineDownLeftIcon from 'phosphor-svelte/lib/ArrowLineDownLeftIcon';
   import ArrowsLeftRightIcon from 'phosphor-svelte/lib/ArrowsLeftRightIcon';
-  import CaretDownIcon from 'phosphor-svelte/lib/CaretDownIcon';
+  import CaretRightIcon from 'phosphor-svelte/lib/CaretRightIcon';
   import ChatTeardropDotsIcon from 'phosphor-svelte/lib/ChatTeardropDotsIcon';
   import CopyIcon from 'phosphor-svelte/lib/CopyIcon';
   import PushPinIcon from 'phosphor-svelte/lib/PushPinIcon';
@@ -1007,8 +1007,8 @@
               aria-expanded={contextOpen}
               onclick={() => (contextOpen = !contextOpen)}
             >
-              <CaretDownIcon
-                class="size-3.5 shrink-0 opacity-50 transition-transform {contextOpen ? 'rotate-180' : ''}"
+              <CaretRightIcon
+                class="size-3.5 shrink-0 opacity-50 transition-transform {contextOpen ? 'rotate-90' : ''}"
               />
               <span class="truncate text-xs font-medium tracking-wide opacity-70">
                 {m.context_available()}
