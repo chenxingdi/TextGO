@@ -55,7 +55,7 @@ jobs:
         run: pnpm check
 
       - name: lint frontend
-        run: npx eslint src
+        run: pnpm exec eslint src
 
       - name: run frontend tests
         run: |

@@ -1,9 +1,9 @@
 use super::identifier::{get_frontmost_context, FrontmostContext};
 use crate::error::AppError;
 use crate::{
-    IBEAM_CURSOR, LONG_PRESS, LONG_PRESS_DURATION, MOUSE_CLICK_EPOCH, REGISTERED_SHORTCUTS,
-    SETTINGS_STORE, SHORTCUT_PAUSED, SHORTCUT_SUSPEND, TOOLBAR_HIDE_ON_SCROLL,
-    TRIPLE_CLICK_REGISTERED,
+    is_triple_click_tracked, IBEAM_CURSOR, LONG_PRESS, LONG_PRESS_DURATION, MOUSE_CLICK_EPOCH,
+    REGISTERED_SHORTCUTS, SETTINGS_STORE, SHORTCUT_PAUSED, SHORTCUT_SUSPEND,
+    TOOLBAR_HIDE_ON_SCROLL, TRIPLE_CLICK_REGISTERED,
 };
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -13,15 +13,55 @@ use tauri_plugin_store::StoreExt;
 
 /// Reuse the blacklist's application lookup when a shortcut uses a predicate.
 /// Application identifiers are captured before fetching the selection asynchronously.
-pub fn get_shortcut_context(app: &AppHandle, shortcut: &str) -> Result<FrontmostContext, AppError> {
+pub(crate) fn get_shortcut_context(
+    app: &AppHandle,
+    shortcut: &str,
+    source: Option<crate::platform::SelectionWindow>,
+) -> Result<FrontmostContext, AppError> {
     let store = app.store(SETTINGS_STORE)?;
-    Ok(get_frontmost_context(store.get("blacklist"), || {
-        shortcut_uses_predicate(
-            store.get("shortcuts").as_ref(),
-            store.get("predicates").as_ref(),
-            shortcut,
-        )
-    }))
+    Ok(get_frontmost_context(
+        store.get("blacklist"),
+        source,
+        || {
+            shortcut_uses_predicate(
+                store.get("shortcuts").as_ref(),
+                store.get("predicates").as_ref(),
+                shortcut,
+            )
+        },
+    ))
+}
+
+/// Check whether a keyboard shortcut group starts a screenshot OCR selection.
+pub fn is_ocr_shortcut(app: &AppHandle, shortcut: &str) -> bool {
+    app.store(SETTINGS_STORE)
+        .map(|store| shortcut_uses_ocr(store.get("shortcuts").as_ref(), shortcut))
+        .unwrap_or(false)
+}
+
+/// Check whether any enabled shortcut group starts a screenshot OCR selection.
+pub fn has_ocr_shortcut(app: &AppHandle) -> bool {
+    app.store(SETTINGS_STORE)
+        .map(|store| any_ocr_shortcut(store.get("shortcuts").as_ref()))
+        .unwrap_or(false)
+}
+
+fn any_ocr_shortcut(shortcuts: Option<&Value>) -> bool {
+    shortcuts.and_then(Value::as_object).is_some_and(|groups| {
+        groups.values().any(|group| {
+            group.get("ocr").and_then(Value::as_bool) == Some(true)
+                && group.get("disabled").and_then(Value::as_bool) != Some(true)
+        })
+    })
+}
+
+/// OCR shortcut groups are keyboard shortcuts marked with `ocr: true` in the frontend settings.
+fn shortcut_uses_ocr(shortcuts: Option<&Value>, shortcut: &str) -> bool {
+    shortcuts
+        .and_then(|value| value.get(shortcut))
+        .and_then(|group| group.get("ocr"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Only enabled shortcut groups referencing an existing, non-empty predicate need appId.
@@ -67,7 +107,7 @@ impl ShortcutHandlerGuard {
     pub fn suspend() -> Self {
         let mut epoch = MOUSE_CLICK_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
         SHORTCUT_SUSPEND.fetch_add(1, Ordering::Relaxed);
-        if TRIPLE_CLICK_REGISTERED.load(Ordering::Relaxed) {
+        if is_triple_click_tracked() {
             *epoch = epoch.wrapping_add(1);
         }
         ShortcutHandlerGuard
@@ -96,7 +136,7 @@ pub fn pause_shortcut_handling(
     {
         let mut epoch = MOUSE_CLICK_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
         SHORTCUT_PAUSED.store(true, Ordering::Relaxed);
-        if TRIPLE_CLICK_REGISTERED.load(Ordering::Relaxed) {
+        if is_triple_click_tracked() {
             *epoch = epoch.wrapping_add(1);
         }
     }
@@ -210,6 +250,16 @@ pub fn is_shortcut_registered(shortcut: String) -> Result<bool, AppError> {
 #[tauri::command]
 pub fn set_force_get_selection(enabled: bool) -> Result<(), AppError> {
     crate::FORCE_GET_SELECTION.store(enabled, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Set the copy on select state.
+#[tauri::command]
+pub fn set_copy_on_select(enabled: bool) -> Result<(), AppError> {
+    let mut epoch = MOUSE_CLICK_EPOCH.lock().unwrap_or_else(|e| e.into_inner());
+    if super::clipboard::change_copy_on_select(enabled) {
+        *epoch = epoch.wrapping_add(1);
+    }
     Ok(())
 }
 
@@ -346,6 +396,35 @@ mod tests {
                 "unregistered",
             ));
         }
+    }
+
+    #[test]
+    fn ocr_warm_up_needs_an_enabled_ocr_group() {
+        assert!(!any_ocr_shortcut(None));
+        assert!(!any_ocr_shortcut(Some(
+            &json!({ "Ctrl+A": { "rules": [] } })
+        )));
+        assert!(!any_ocr_shortcut(Some(
+            &json!({ "Ctrl+A": { "ocr": true, "disabled": true } })
+        )));
+        assert!(any_ocr_shortcut(Some(&json!({
+            "Ctrl+A": { "rules": [] },
+            "Ctrl+B": { "ocr": true }
+        }))));
+    }
+
+    #[test]
+    fn ocr_lookup_requires_the_current_group_to_be_marked() {
+        let shortcuts = json!({
+            "Meta+Digit1": { "mode": "toolbar", "rules": [], "ocr": true },
+            "Meta+Digit2": { "mode": "quiet", "rules": [] },
+            "Meta+Digit3": { "mode": "quiet", "rules": [], "ocr": false }
+        });
+        assert!(shortcut_uses_ocr(Some(&shortcuts), "Meta+Digit1"));
+        assert!(!shortcut_uses_ocr(Some(&shortcuts), "Meta+Digit2"));
+        assert!(!shortcut_uses_ocr(Some(&shortcuts), "Meta+Digit3"));
+        assert!(!shortcut_uses_ocr(Some(&shortcuts), "Meta+Digit4"));
+        assert!(!shortcut_uses_ocr(None, "Meta+Digit1"));
     }
 
     #[test]

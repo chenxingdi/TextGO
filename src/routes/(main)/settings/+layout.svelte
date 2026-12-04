@@ -28,6 +28,7 @@
   import MouseLeftClickIcon from 'phosphor-svelte/lib/MouseLeftClickIcon';
   import PaletteIcon from 'phosphor-svelte/lib/PaletteIcon';
   import RobotIcon from 'phosphor-svelte/lib/RobotIcon';
+  import ScanIcon from 'phosphor-svelte/lib/ScanIcon';
   import ScrollIcon from 'phosphor-svelte/lib/ScrollIcon';
   import SelectionBackgroundIcon from 'phosphor-svelte/lib/SelectionBackgroundIcon';
   import SphereIcon from 'phosphor-svelte/lib/SphereIcon';
@@ -150,6 +151,8 @@
     cleaned.denoPath = '';
     cleaned.pythonPath = '';
     delete cleaned.popupWindowSize;
+    // OCR languages are installed per Windows system
+    delete cleaned.ocrLanguage;
 
     for (const key of ['autoStart', 'accessibility']) {
       if (Object.hasOwn(currentSettings, key)) {
@@ -482,6 +485,7 @@
       {@render menu(SelectionBackgroundIcon, m.context_settings(), resolve('/(main)/settings/context'))}
       {@render menu(PaletteIcon, m.display_settings(), resolve('/(main)/settings/display'))}
       {@render menu(MouseLeftClickIcon, m.mouse_settings(), resolve('/(main)/settings/mouse'))}
+      {@render menu(ScanIcon, m.screenshot_ocr(), resolve('/(main)/settings/ocr'))}
       {@render menu(GearIcon, m.general_settings(), resolve('/(main)/settings/general'))}
     </ul>
     <Updater />
