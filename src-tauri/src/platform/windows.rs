@@ -147,7 +147,6 @@ pub(crate) fn get_selection_window() -> Option<super::SelectionWindow> {
 
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn GetClipboardSequenceNumber() -> u32;
     fn GetAsyncKeyState(key: i32) -> i16;
 }
 

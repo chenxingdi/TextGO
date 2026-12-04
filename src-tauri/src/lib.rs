@@ -67,10 +67,6 @@ pub const SIMULATED_INPUT_MARKER: u32 = 0x0054_474f;
 pub static CLIPBOARD: LazyLock<Mutex<Result<ClipboardContext, String>>> =
     LazyLock::new(|| Mutex::new(ClipboardContext::new().map_err(|e| e.to_string())));
 
-// global selected text cache with timestamp
-pub static SELECTION_TEXT_CACHE: LazyLock<Mutex<Option<(String, Instant)>>> =
-    LazyLock::new(|| Mutex::new(None));
-
 // context captured while the source application still owned focus; replaced on every new selection
 pub static SELECTION_CONTEXT_CACHE: LazyLock<Mutex<Option<platform::SelectionContext>>> =
     LazyLock::new(|| Mutex::new(None));

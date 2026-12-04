@@ -3,7 +3,7 @@ use crate::clipboard_watch;
 use crate::commands::clipboard::{
     capture_automatic_clipboard, get_clipboard_text, with_clipboard_backup, CopyGuard,
 };
-use crate::commands::keyboard::{configured_copy_insert, send_copy_keys};
+use crate::commands::keyboard::{configured_copy_insert, send_copy_keys_with};
 use crate::commands::shortcut::ShortcutHandlerGuard;
 use crate::error::AppError;
 use crate::platform::{self, SelectionContext};
@@ -11,7 +11,7 @@ use crate::selection_profile;
 use crate::{
     CONTEXT_CLIPBOARD, CONTEXT_CLIPBOARD_AGE_MAX, CONTEXT_CLIPBOARD_AGE_MIN,
     CONTEXT_CLIPBOARD_MAX_AGE_SECS, CONTEXT_FINISHED, CONTEXT_GENERATION, CONTEXT_LIMIT,
-    FORCE_GET_SELECTION, SELECTION_CONTEXT_CACHE, SELECTION_TEXT_CACHE,
+    FORCE_GET_SELECTION, SELECTION_CONTEXT_CACHE,
 };
 use clipboard_rs::Clipboard;
 use log::{debug, warn};
@@ -497,12 +497,28 @@ async fn get_selection_fallback(
     }
 
     with_clipboard_backup(true, || async move {
-        let _ = app.run_on_main_thread(move || {
-            let _ = send_copy_keys(Some(false), Some(!mouse));
-        });
+        // Qt4 based readers such as GoldenDict ignore Ctrl+C and copy with Ctrl+Insert only, so an
+        // ordinary read tries both combinations. The one that worked last time goes first: starting
+        // with the combination the application ignores costs a full timeout on every selection.
         let max_wait_ms = MAX_WAIT_TIME.load(Ordering::Relaxed);
-        let selected_text =
-            wait_for_copied_text(max_wait_ms, get_clipboard_text, || guard.can_read()).await;
+        let insert = preferred_copy_insert();
+        let configured = copy_selection(&app, mouse, insert, max_wait_ms, &guard).await;
+
+        #[cfg(target_os = "macos")]
+        let selected_text = configured;
+
+        #[cfg(not(target_os = "macos"))]
+        let selected_text = if configured.is_empty() && guard.can_read() {
+            debug!("Preferred copy shortcut produced no text, retrying with the other one");
+            let other = !insert;
+            let text = copy_selection(&app, mouse, other, SECOND_ATTEMPT_WAIT, &guard).await;
+            if !text.is_empty() {
+                COPY_COMBINATION.store(u8::from(other), Ordering::Relaxed);
+            }
+            text
+        } else {
+            configured
+        };
 
         if selected_text.is_empty() {
             warn!(
@@ -564,6 +580,29 @@ impl Drop for AutomaticCopyKeys {
     fn drop(&mut self) {
         AUTOMATIC_COPY_KEYS.store(false, Ordering::Relaxed);
     }
+}
+
+/// Send one copy combination and wait for the clipboard to publish the selection.
+///
+/// @param app - application handle, used to send the keys on the main thread
+/// @param mouse - whether the selection came from a mouse gesture
+/// @param insert - send Ctrl+Insert instead of Ctrl+C; ignored on macOS
+/// @param timeout - how long the clipboard may take to publish the copied text
+/// @param guard - guard describing the current copy generation
+/// @returns copied text, or an empty string when the combination copied nothing
+async fn copy_selection(
+    app: &AppHandle,
+    mouse: bool,
+    insert: bool,
+    timeout: Duration,
+    guard: &CopyGuard,
+) -> String {
+    let _ = app.run_on_main_thread(move || {
+        // mouse-triggered selections don't need to release modifier keys
+        let _ = send_copy_keys_with(insert, Some(false), Some(!mouse));
+    });
+    let max_wait_ms = timeout.as_millis() as u64;
+    wait_for_copied_text(max_wait_ms, get_clipboard_text, || guard.can_read()).await
 }
 
 /// Whether the next copy attempt should send Ctrl+Insert.

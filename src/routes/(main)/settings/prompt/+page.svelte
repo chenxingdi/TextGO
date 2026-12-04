@@ -165,42 +165,37 @@
   });
 </script>
 
-<div class="flex min-h-(--app-h) flex-col gap-2">
-  <Setting icon={RobotIcon} title={m.ai_conversation()} moreOptions={() => promptOptions.show()}>
-    <List
-      icon={SparkleIcon}
-      title={m.prompt_template_count({ count: prompts.current.length })}
-      name={m.prompt_template()}
-      hint={m.ai_conversation_hint()}
-      bind:data={prompts.current}
-      oncreate={() => promptCreator.showModal()}
-      onimport={async () => {
-        try {
-          const path = await open({
-            multiple: false,
-            directory: false,
-            filters: [{ name: 'JSON', extensions: ['json'] }]
+<Setting icon={RobotIcon} title={m.ai_conversation()} moreOptions={() => promptOptions.show()} class="min-h-(--app-h)">
+  <List
+    icon={SparkleIcon}
+    title={m.prompt_template_count({ count: prompts.current.length })}
+    name={m.prompt_template()}
+    hint={m.ai_conversation_hint()}
+    bind:data={prompts.current}
+    oncreate={() => promptCreator.showModal()}
+    onimport={async () => {
+      try {
+        const path = await open({
+          multiple: false,
+          directory: false,
+          filters: [{ name: 'JSON', extensions: ['json'] }]
+        });
+        if (path) {
+          const id = (await basename(path)).replace(/\.json$/i, '');
+          const contents = await readTextFile(path);
+          promptCreator.install({
+            id: id,
+            ...JSON.parse(contents)
           });
-          if (path) {
-            const id = (await basename(path)).replace(/\.json$/i, '');
-            const contents = await readTextFile(path);
-            promptCreator.install({
-              id: id,
-              ...JSON.parse(contents)
-            });
-          }
-        } catch (error) {
-          console.error(`Failed to import prompt: ${error}`);
         }
-      }}
-      onexport={async (items) => {
-        try {
-          if (await exportExtensions(items)) {
-            alert(m.export_success());
-          }
-        } catch (error) {
-          console.error(`Failed to export prompt: ${error}`);
-          alert({ level: 'error', message: m.export_failed() });
+      } catch (error) {
+        console.error(`Failed to import prompt: ${error}`);
+      }
+    }}
+    onexport={async (items) => {
+      try {
+        if (await exportExtensions(items)) {
+          alert(m.export_success());
         }
       } catch (error) {
         console.error(`Failed to export prompt: ${error}`);
