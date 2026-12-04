@@ -1,7 +1,5 @@
 use crate::clipboard_context;
 use crate::clipboard_watch;
-#[cfg(target_os = "windows")]
-use crate::commands::clipboard::clipboard_sequence;
 use crate::commands::clipboard::{
     capture_automatic_clipboard, get_clipboard_text, with_clipboard_backup, CopyGuard,
 };
@@ -613,7 +611,7 @@ async fn copy_selection(
     // while a Qt4 reader (GoldenDict) is still publishing is what crashes it, so the sequence
     // number - a plain Win32 counter that never opens the clipboard - decides when the copy landed.
     #[cfg(target_os = "windows")]
-    let baseline = clipboard_sequence();
+    let baseline = platform::clipboard_change_count();
 
     let _ = app.run_on_main_thread(move || {
         // mouse-triggered selections don't need to release modifier keys
@@ -626,7 +624,7 @@ async fn copy_selection(
         let mut published = false;
         while Instant::now() < deadline {
             tokio::time::sleep(CLIPBOARD_CHECK_INTERVAL).await;
-            if clipboard_sequence() != baseline {
+            if platform::clipboard_change_count() != baseline {
                 published = true;
                 break;
             }
