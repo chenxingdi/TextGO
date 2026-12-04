@@ -202,33 +202,36 @@
           console.error(`Failed to export prompt: ${error}`);
           alert({ level: 'error', message: m.export_failed() });
         }
-      }}
-    >
-      {#snippet row(item)}
-        {@const ProviderIcon = providerIcons[item.provider]}
-        <Icon icon={item.icon || 'Robot'} class="size-5" />
-        <div class="flex items-center gap-4 truncate list-col-grow" title={item.id}>
-          <span class="min-w-8 truncate text-base font-light">{item.id}</span>
-          <span class="badge min-w-14 truncate badge-ghost badge-sm" title={item.model}>
-            {#if ProviderIcon}
-              <ProviderIcon class="h-4 shrink-0" />
-            {:else}
-              <CubeIcon class="size-4 shrink-0 opacity-80" />
-            {/if}
-            <span class="truncate opacity-80">{item.model}</span>
-          </span>
-        </div>
-        <Button
-          icon={PencilSimpleLineIcon}
-          onclick={(event) => {
-            event.stopPropagation();
-            promptUpdater.showModal(item.id);
-          }}
-        />
-      {/snippet}
-    </List>
-  </Setting>
-</div>
+      } catch (error) {
+        console.error(`Failed to export prompt: ${error}`);
+        alert({ level: 'error', message: m.export_failed() });
+      }
+    }}
+  >
+    {#snippet row(item)}
+      {@const ProviderIcon = providerIcons[item.provider]}
+      <Icon icon={item.icon || 'Robot'} class="size-5" />
+      <div class="list-col-grow flex items-center gap-4 truncate" title={item.id}>
+        <span class="min-w-8 truncate text-base font-light">{item.id}</span>
+        <span class="badge min-w-14 truncate badge-ghost badge-sm" title={item.model}>
+          {#if ProviderIcon}
+            <ProviderIcon class="h-4 shrink-0" />
+          {:else}
+            <CubeIcon class="size-4 shrink-0 opacity-80" />
+          {/if}
+          <span class="truncate opacity-80">{item.model}</span>
+        </span>
+      </div>
+      <Button
+        icon={PencilSimpleLineIcon}
+        onclick={(event) => {
+          event.stopPropagation();
+          promptUpdater.showModal(item.id);
+        }}
+      />
+    {/snippet}
+  </List>
+</Setting>
 
 <Prompt bind:this={promptCreator} prompts={prompts.current} />
 <Prompt bind:this={promptUpdater} prompts={prompts.current} />

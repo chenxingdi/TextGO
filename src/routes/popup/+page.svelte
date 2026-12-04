@@ -301,7 +301,7 @@
   );
 
   // shortcut trigger record
-  let entry: Entry | null = $state(null);
+  let entry = $state<Entry | null>(null);
   let result = $state('');
 
   // determine if in prompt mode
@@ -1185,6 +1185,15 @@
 {/key}
 
 <style>
+  /*
+   * Keep the action row on its own compositing layer for its whole lifetime. Otherwise WebKit creates the layer
+   * only when the opacity transition starts and invalidates the old pixels against that new layer, which leaves a
+   * stale copy of the layerless timestamp text in the scroll container while the buttons fade out correctly.
+   */
+  .response-actions {
+    will-change: opacity;
+  }
+
   .assistant-reply:not(:hover) .response-actions:not(:has(:focus-visible), .speaking) {
     time {
       visibility: hidden;
