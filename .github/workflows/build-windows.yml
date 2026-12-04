@@ -39,8 +39,9 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # the generated messages are gitignored and are otherwise only produced by the vite plugin
+      # pnpm exec resolves the local bin; npx mis-resolves the scoped package bin on node 26
       - name: compile messages
-        run: npx paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide
+        run: pnpm exec paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide
 
       # -A deprecated keeps the gate useful: stable rustc 1.99 deprecates a std method that the
       # upstream code still calls, which is unrelated to this branch. Everything else must be clean.

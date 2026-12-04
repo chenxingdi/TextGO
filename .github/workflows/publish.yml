@@ -49,8 +49,9 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # the generated messages are gitignored and are otherwise only produced by the vite plugin
+      # pnpm exec resolves the local bin; npx mis-resolves the scoped package bin on node 26
       - name: compile messages
-        run: npx paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide
+        run: pnpm exec paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide
 
       # the bundler downloads NSIS and its helper DLL at build time; a 504 from that download is what
       # broke the previous release, so a failed attempt is retried instead of abandoning the release
