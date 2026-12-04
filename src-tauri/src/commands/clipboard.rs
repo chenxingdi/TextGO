@@ -257,11 +257,19 @@ pub fn get_clipboard_text() -> Result<String, AppError> {
     })
 }
 
-/// Set clipboard text content.
+/// Set clipboard text content produced by the application itself.
+///
+/// The recorded user copy is forgotten: an answer, a translation or a script result replaces the
+/// slot, so the paragraph copied a moment ago is gone and its moment must not date this text as
+/// surrounding context.
+///
+/// @param text - text produced by the application
 #[tauri::command]
 pub async fn set_clipboard_text(text: String) -> Result<(), AppError> {
     let _transaction = CLIPBOARD_TRANSACTION.lock().await;
-    write_paste_text(text)
+    write_paste_text(text)?;
+    clipboard_watch::forget_copy();
+    Ok(())
 }
 
 // enter_text already owns the transaction through the target application's paste.

@@ -1,5 +1,7 @@
 use crate::clipboard_context;
 use crate::clipboard_watch;
+#[cfg(target_os = "windows")]
+use crate::commands::clipboard::clipboard_sequence;
 use crate::commands::clipboard::{
     capture_automatic_clipboard, get_clipboard_text, with_clipboard_backup, CopyGuard,
 };
@@ -37,6 +39,9 @@ const CONTEXT_READ_BUDGET: Duration = Duration::from_millis(1500);
 
 // poll interval while waiting for a capture to finish
 const CONTEXT_WAIT_INTERVAL: Duration = Duration::from_millis(5);
+
+// how often a copy waits for the clipboard counter to move
+const CLIPBOARD_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 // copy combination that produced text last, so it is tried first on the next selection
 const COPY_COMBINATION_UNKNOWN: u8 = u8::MAX;
@@ -135,7 +140,7 @@ pub(crate) async fn read_selection(
     // surrounding-text channels are worth trying; the lookup costs well under a millisecond
     let app_id = platform::get_frontmost_app_id().unwrap_or_default();
     let previous_text = get_clipboard_text().ok().filter(|text| !text.is_empty());
-    let Some(text) = get_selection_fallback(app, mouse, guard).await? else {
+    let Some(text) = get_selection_fallback(app, mouse, &app_id, guard).await? else {
         return Ok(None);
     };
     let text = confirmed_fallback(text, || guard.can_read());
@@ -469,6 +474,7 @@ pub fn set_context_clipboard_max_age(seconds: u64) -> Result<(), AppError> {
 async fn get_selection_fallback(
     app: AppHandle,
     mouse: bool,
+    app_id: &str,
     guard: CopyGuard,
 ) -> Result<Option<String>, AppError> {
     guard.cache_selection(None);
@@ -496,14 +502,17 @@ async fn get_selection_fallback(
         .await;
     }
 
-    with_clipboard_backup(true, || async move {
+    let app_id = app_id.to_string();
+    with_clipboard_backup(true, move || {
+        let app_id = app_id.clone();
+        async move {
         // Qt4 based readers such as GoldenDict ignore Ctrl+C and copy with Ctrl+Insert only, so an
         // ordinary read tries both combinations. The one that worked last time goes first: starting
         // with the combination the application ignores costs a full timeout on every selection.
         let max_wait_ms = MAX_WAIT_TIME.load(Ordering::Relaxed);
         let timeout = Duration::from_millis(max_wait_ms);
         let insert = preferred_copy_insert();
-        let configured = copy_selection(&app, mouse, insert, timeout, &guard).await;
+        let configured = copy_selection(&app, mouse, insert, timeout, &app_id, &guard).await;
 
         #[cfg(target_os = "macos")]
         let selected_text = configured;
@@ -512,7 +521,7 @@ async fn get_selection_fallback(
         let selected_text = if configured.is_empty() && guard.can_read() {
             debug!("Preferred copy shortcut produced no text, retrying with the other one");
             let other = !insert;
-            let text = copy_selection(&app, mouse, other, SECOND_ATTEMPT_WAIT, &guard).await;
+            let text = copy_selection(&app, mouse, other, SECOND_ATTEMPT_WAIT, &app_id, &guard).await;
             if !text.is_empty() {
                 COPY_COMBINATION.store(u8::from(other), Ordering::Relaxed);
             }
@@ -541,6 +550,7 @@ async fn get_selection_fallback(
         }
 
         Ok(selected_text)
+        }
     })
     .await
     .map(Some)
@@ -596,13 +606,45 @@ async fn copy_selection(
     mouse: bool,
     insert: bool,
     timeout: Duration,
+    app_id: &str,
     guard: &CopyGuard,
 ) -> String {
+    // Windows: wait for the clipboard counter to move instead of opening the clipboard. Reading
+    // while a Qt4 reader (GoldenDict) is still publishing is what crashes it, so the sequence
+    // number - a plain Win32 counter that never opens the clipboard - decides when the copy landed.
+    #[cfg(target_os = "windows")]
+    let baseline = clipboard_sequence();
+
     let _ = app.run_on_main_thread(move || {
         // mouse-triggered selections don't need to release modifier keys
         let _ = send_copy_keys_with(insert, Some(false), Some(!mouse));
     });
-    let max_wait_ms = timeout.as_millis() as u64;
+
+    #[cfg(target_os = "windows")]
+    {
+        let deadline = Instant::now() + timeout;
+        let mut published = false;
+        while Instant::now() < deadline {
+            tokio::time::sleep(CLIPBOARD_CHECK_INTERVAL).await;
+            if clipboard_sequence() != baseline {
+                published = true;
+                break;
+            }
+        }
+        if !published {
+            return String::new();
+        }
+
+        // the counter moves before the owner finishes publishing; a browser is readable almost
+        // immediately, a Qt4 reader needs the full wait
+        tokio::time::sleep(Duration::from_millis(selection_profile::settle_ms(app_id))).await;
+    }
+
+    // other platforms keep the older behaviour: poll the clipboard until the selection appears
+    #[cfg(not(target_os = "windows"))]
+    let _ = app_id;
+
+    let max_wait_ms = timeout.as_millis().max(1) as u64;
     wait_for_copied_text(max_wait_ms, get_clipboard_text, || guard.can_read()).await
 }
 
