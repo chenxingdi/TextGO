@@ -501,8 +501,9 @@ async fn get_selection_fallback(
         // ordinary read tries both combinations. The one that worked last time goes first: starting
         // with the combination the application ignores costs a full timeout on every selection.
         let max_wait_ms = MAX_WAIT_TIME.load(Ordering::Relaxed);
+        let timeout = Duration::from_millis(max_wait_ms);
         let insert = preferred_copy_insert();
-        let configured = copy_selection(&app, mouse, insert, max_wait_ms, &guard).await;
+        let configured = copy_selection(&app, mouse, insert, timeout, &guard).await;
 
         #[cfg(target_os = "macos")]
         let selected_text = configured;

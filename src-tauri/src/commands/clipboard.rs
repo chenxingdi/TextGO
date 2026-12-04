@@ -269,6 +269,21 @@ pub(super) fn write_paste_text(text: String) -> Result<(), AppError> {
     run(|| Ok(CLIPBOARD.lock()?.as_ref()?.set_text(text)?))
 }
 
+/// Write text the user asked us to copy.
+///
+/// The write is dated as a user copy so that a selection made shortly afterwards can use the text
+/// as surrounding context. Every copy the user starts through the UI must use this command,
+/// otherwise copying a paragraph with our own toolbar never becomes usable as context.
+///
+/// @param text - text the user asked to copy
+#[tauri::command]
+pub async fn copy_text(text: String) -> Result<(), AppError> {
+    let _transaction = CLIPBOARD_TRANSACTION.lock().await;
+    write_paste_text(text)?;
+    clipboard_watch::note_user_copy();
+    Ok(())
+}
+
 /// Set clipboard image content from PNG bytes sent as the raw request body.
 #[tauri::command]
 pub async fn set_clipboard_image(request: tauri::ipc::Request<'_>) -> Result<(), AppError> {
