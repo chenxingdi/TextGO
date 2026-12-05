@@ -16,7 +16,7 @@ use fern::colors::ColoredLevelConfig;
 use handlers::handle_keyboard_event;
 use log::LevelFilter;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent, WebviewWindow, WindowEvent};
 use tauri_plugin_deep_link::DeepLinkExt;
@@ -86,6 +86,15 @@ const OCR_WARM_UP_DELAY_SECS: u64 = 5;
 
 // maximum characters captured from around the selection; zero disables capture
 pub static CONTEXT_LIMIT: AtomicUsize = AtomicUsize::new(0);
+
+// source of the surrounding text: 0 = platform accessibility (UIA/AX), 1 = clipboard copy
+pub static CONTEXT_SOURCE: AtomicU8 = AtomicU8::new(0);
+
+// identifier used for the platform accessibility context source
+pub const CONTEXT_SOURCE_ACCESSIBILITY: u8 = 0;
+
+// identifier used for the clipboard context source
+pub const CONTEXT_SOURCE_CLIPBOARD: u8 = 1;
 
 // generation of the selection context capture that is current; newer selections supersede older
 // captures, whose results are dropped
@@ -331,6 +340,7 @@ pub fn run() {
             get_selection,
             get_selection_context,
             set_context_limit,
+            set_context_source,
             set_context_clipboard,
             set_context_clipboard_max_age,
             get_clipboard_text,
@@ -402,6 +412,19 @@ fn setup_app(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
             0
         };
         CONTEXT_LIMIT.store(limit, Ordering::Relaxed);
+
+        let source = store
+            .get("contextSource")
+            .and_then(|value| value.as_str())
+            .unwrap_or("clipboard");
+        CONTEXT_SOURCE.store(
+            if source == "clipboard" {
+                CONTEXT_SOURCE_CLIPBOARD
+            } else {
+                CONTEXT_SOURCE_ACCESSIBILITY
+            },
+            Ordering::Relaxed,
+        );
     }
 
     // load the clipboard context setting before the monitor starts, including when the main window

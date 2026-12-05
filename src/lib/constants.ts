@@ -164,6 +164,8 @@ export const POPUP_FONT_SIZE = {
 
 /**
  * Maximum characters captured from the text around the selection.
+ *
+ * Only used by the accessibility (UIA/AX) context source.
  */
 export const CONTEXT_TEXT_LIMIT = {
   min: 20,

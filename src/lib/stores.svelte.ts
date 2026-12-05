@@ -375,7 +375,7 @@ export const smartContext = persisted<boolean>('smartContext', false, {
   }
 });
 
-// maximum characters captured from the text around the selection
+// maximum characters captured from the text around the selection (UIA source only)
 export const smartContextLimit = persisted<number>('smartContextLimit', CONTEXT_TEXT_LIMIT.default, {
   onload: (limit) => {
     // records stored with the previous range must not leave the slider showing an out of range value
@@ -388,6 +388,13 @@ export const smartContextLimit = persisted<number>('smartContextLimit', CONTEXT_
     if (smartContext.current) {
       invoke('set_context_limit', { limit });
     }
+  }
+});
+
+// source of the surrounding text; accessibility and clipboard are exclusive
+export const contextSource = persisted<'accessibility' | 'clipboard'>('contextSource', 'clipboard', {
+  onchange: (source) => {
+    invoke('set_context_source', { source });
   }
 });
 

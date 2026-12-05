@@ -7,12 +7,9 @@
 //! are too long for the browser and still too short for the reader.
 //!
 //! This module remembers what each application actually did, so a selection can skip work that has
-//! already proved useless for that application:
-//!
-//! * the surrounding-text capture overran its inline budget, so the next selection does not wait
-//!   for it - the popup still reads the finished capture through `get_selection_context`;
-//! * the application publishes no text control, so its next selection goes straight to the document
-//!   fallback instead of spending hundreds of milliseconds in a walk that returns nothing.
+//! already proved useless for that application: the surrounding-text capture overran its inline
+//! budget, so the next selection does not wait for it - the popup still reads the finished capture
+//! through `get_selection_context`.
 //!
 //! It also holds the clipboard settle wait. That one is a fixed decision rather than a measurement:
 //! a browser publishes a copy almost immediately, while a Qt4 reader keeps writing after its
@@ -46,20 +43,13 @@ const MAX_PROFILES: usize = 32;
 /// What one application was measured doing.
 #[derive(Clone, Copy, Debug, Default)]
 struct Profile {
-    /// Whether the application published readable text controls for its document; `None` until it
-    /// has been looked at. Only the Windows capture walks text controls, so on macOS this stays
-    /// `None`.
-    text_nodes: Option<bool>,
     /// Whether the surrounding-text capture overran the inline budget last time.
     slow_capture: bool,
 }
 
 impl Profile {
     /// State of an application that has not been measured yet.
-    const UNMEASURED: Profile = Profile {
-        text_nodes: None,
-        slow_capture: false,
-    };
+    const UNMEASURED: Profile = Profile { slow_capture: false };
 }
 
 static PROFILES: LazyLock<Mutex<HashMap<String, Profile>>> =
@@ -82,7 +72,7 @@ fn update_profile(app_id: &str, update: impl FnOnce(&mut Profile)) {
         // drop an entry that still holds only defaults first, any entry otherwise
         let removable = profiles
             .iter()
-            .find(|(_key, profile)| profile.text_nodes.is_none() && !profile.slow_capture)
+            .find(|(_key, profile)| !profile.slow_capture)
             .map(|(key, _profile)| key.clone())
             .or_else(|| profiles.keys().next().cloned());
         if let Some(key) = removable {
@@ -105,26 +95,6 @@ pub fn settle_ms(app_id: &str) -> u64 {
     } else {
         DEFAULT_SETTLE_MS
     }
-}
-
-/// Whether this application published readable text controls the last time it was looked at.
-///
-/// Only the Windows capture walks text controls, so the measurements are kept there.
-///
-/// @param app_id - identifier of the application
-/// @returns `Some(false)` when the walk found nothing, `None` when it has not been tried
-#[cfg(target_os = "windows")]
-pub fn has_text_nodes(app_id: &str) -> Option<bool> {
-    with_profile(app_id, |profile| profile.text_nodes)
-}
-
-/// Record whether the text-control walk found anything in this application.
-///
-/// @param app_id - identifier of the application
-/// @param found - whether the walk returned any control name
-#[cfg(target_os = "windows")]
-pub fn record_text_nodes(app_id: &str, found: bool) {
-    update_profile(app_id, |profile| profile.text_nodes = Some(found));
 }
 
 /// Whether this application's capture overran the inline budget last time.
@@ -168,8 +138,6 @@ mod tests {
     fn an_unseen_application_has_no_measurements() {
         let _state = reset();
         assert!(!capture_is_slow("unknown-reader"));
-        #[cfg(target_os = "windows")]
-        assert_eq!(has_text_nodes("unknown-reader"), None);
     }
 
     #[test]
@@ -199,18 +167,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "windows")]
-    fn text_node_support_is_remembered_per_application() {
-        let _state = reset();
-        record_text_nodes("reader-without-text", false);
-        record_text_nodes("reader-with-text", true);
-
-        assert_eq!(has_text_nodes("reader-without-text"), Some(false));
-        assert_eq!(has_text_nodes("reader-with-text"), Some(true));
-        assert_eq!(has_text_nodes("never-looked"), None);
-    }
-
-    #[test]
     fn capture_speed_is_remembered_per_application() {
         let _state = reset();
         record_capture_speed("slow-reader", true);
@@ -226,11 +182,6 @@ mod tests {
         record_capture_speed("", true);
 
         assert!(!capture_is_slow(""));
-        #[cfg(target_os = "windows")]
-        {
-            record_text_nodes("", false);
-            assert_eq!(has_text_nodes(""), None);
-        }
     }
 
     #[test]

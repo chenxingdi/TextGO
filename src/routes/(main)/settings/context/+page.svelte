@@ -8,6 +8,7 @@
   import {
     contextClipboard,
     contextClipboardMaxAge,
+    contextSource,
     smartContext,
     smartContextDisplay,
     smartContextLimit
@@ -23,6 +24,21 @@
     </fieldset>
     <div class="divider my-0 opacity-60"></div>
     <fieldset class="flex items-center justify-between gap-1">
+      <Label inline tip={m.context_source_tip()} tipPlacement="duplex">
+        {m.context_source()}
+      </Label>
+      <Select
+        options={[
+          { value: 'clipboard', label: m.context_source_clipboard() },
+          { value: 'accessibility', label: m.context_source_accessibility() }
+        ]}
+        bind:value={contextSource.current}
+        class="w-28 select-sm"
+        disabled={!smartContext.current}
+      />
+    </fieldset>
+    <div class="divider my-0 opacity-60"></div>
+    <fieldset class="flex items-center justify-between gap-1">
       <Label inline tip={m.context_paragraph_limit_tip()} tipPlacement="duplex">
         {m.context_paragraph_limit()}
         <span class="ml-1 text-xs opacity-70">{smartContextLimit.current}</span>
@@ -33,14 +49,17 @@
         min={CONTEXT_TEXT_LIMIT.min}
         max={CONTEXT_TEXT_LIMIT.max}
         step={CONTEXT_TEXT_LIMIT.step}
-        disabled={!smartContext.current}
+        disabled={!smartContext.current || contextSource.current !== 'accessibility'}
         bind:value={smartContextLimit.current}
       />
     </fieldset>
     <div class="divider my-0 opacity-60"></div>
     <fieldset class="flex items-center justify-between gap-1">
       <Label tip={m.context_clipboard_tip()} tipPlacement="duplex">{m.context_clipboard()}</Label>
-      <Toggle bind:value={contextClipboard.current} disabled={!smartContext.current} />
+      <Toggle
+        bind:value={contextClipboard.current}
+        disabled={!smartContext.current || contextSource.current !== 'clipboard'}
+      />
     </fieldset>
     <div class="divider my-0 opacity-60"></div>
     <fieldset class="flex items-center justify-between gap-1">
@@ -55,7 +74,7 @@
         ]}
         bind:value={contextClipboardMaxAge.current}
         class="w-28 select-sm"
-        disabled={!smartContext.current || !contextClipboard.current}
+        disabled={!smartContext.current || contextSource.current !== 'clipboard' || !contextClipboard.current}
       />
     </fieldset>
     <div class="divider my-0 opacity-60"></div>

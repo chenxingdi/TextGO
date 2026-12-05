@@ -11,7 +11,8 @@ use crate::selection_profile;
 use crate::{
     CONTEXT_CLIPBOARD, CONTEXT_CLIPBOARD_AGE_MAX, CONTEXT_CLIPBOARD_AGE_MIN,
     CONTEXT_CLIPBOARD_MAX_AGE_SECS, CONTEXT_FINISHED, CONTEXT_GENERATION, CONTEXT_LIMIT,
-    FORCE_GET_SELECTION, SELECTION_CONTEXT_CACHE,
+    CONTEXT_SOURCE, CONTEXT_SOURCE_ACCESSIBILITY, CONTEXT_SOURCE_CLIPBOARD, FORCE_GET_SELECTION,
+    SELECTION_CONTEXT_CACHE,
 };
 use clipboard_rs::Clipboard;
 use log::{debug, warn};
@@ -82,9 +83,10 @@ pub(crate) async fn read_selection(
     // must not be mistaken for a copy the user made
     let _observation = clipboard_watch::suspend_observation();
 
-    // the channel is available to every trigger; the freshness window is what keeps it meaningful
-    let clipboard_allowed =
-        CONTEXT_CLIPBOARD.load(Ordering::Relaxed) && CONTEXT_LIMIT.load(Ordering::Relaxed) > 0;
+    // the clipboard channel is only read when it is the selected context source
+    let clipboard_allowed = CONTEXT_SOURCE.load(Ordering::Relaxed) == CONTEXT_SOURCE_CLIPBOARD
+        && CONTEXT_CLIPBOARD.load(Ordering::Relaxed)
+        && CONTEXT_LIMIT.load(Ordering::Relaxed) > 0;
 
     // Ordinary reads keep the existing suspension. An automatic read must still see
     // the physical third click while a double-click copy is being processed.
@@ -103,6 +105,9 @@ pub(crate) async fn read_selection(
     if let Some(text) = native_result(platform::get_selection(automatic).ok().flatten(), automatic)
     {
         guard.cache_selection(None);
+        // Read the old clipboard before an automatic copy replaces it with the selection, so a
+        // clipboard-context capture can still find the paragraph the user copied earlier.
+        let previous_text = clipboard_allowed.then(get_clipboard_text).and_then(Result::ok);
         if should_copy_selection(automatic, &text) {
             let selected = text.clone();
             match guard
@@ -117,12 +122,13 @@ pub(crate) async fn read_selection(
 
         // Capturing the surrounding text must not depend on how the selection was triggered.
         // An ordinary keyboard read uses CopyGuard::ordinary(), so gating this on
-        // should_copy_selection would skip UIA's paragraph and leave the popup without context.
+        // should_copy_selection would skip accessibility's paragraph and leave the popup without
+        // context.
         if text.is_empty() {
             return Ok(Some(text));
         }
         let app_id = platform::get_frontmost_app_id().unwrap_or_default();
-        let text = with_context(text, None, selection_at, clipboard_allowed, &app_id).await;
+        let text = with_context(text, previous_text, selection_at, clipboard_allowed, &app_id).await;
         return Ok(Some(text));
     }
 
@@ -285,12 +291,16 @@ async fn wait_for_context(generation: u64, budget: Duration) {
 /// Capture the surrounding context of the focused selection while the source application still
 /// owns focus, and return it for the popup that is about to open.
 ///
+/// Only the selected source is read: accessibility (UIA on Windows, AX on macOS) or the clipboard.
+/// The two channels are never mixed and no capability detection is performed - an application that
+/// cannot answer the selected channel simply yields no context.
+///
 /// The capture is best-effort: failures only leave the context empty and never block the selection.
 ///
 /// @param selection - selected text, used by the fallbacks that locate it in the application
 /// @param previous_text - text the clipboard held before the selection copy, if any
 /// @param selection_at - moment the user made the selection
-/// @param clipboard_allowed - whether the clipboard channel is enabled by the settings
+/// @param clipboard_allowed - whether clipboard context is enabled and selected in the settings
 /// @returns captured context, with empty fields when nothing could be read
 fn capture_context(
     selection: &str,
@@ -303,7 +313,13 @@ fn capture_context(
         return SelectionContext::default();
     }
 
-    let mut context = match platform::get_selection_context(limit, selection) {
+    if CONTEXT_SOURCE.load(Ordering::Relaxed) == CONTEXT_SOURCE_CLIPBOARD {
+        return capture_clipboard_context(selection, previous_text, selection_at, limit, clipboard_allowed);
+    }
+
+    // Accessibility is the other source. It is used as-is, with no attempt to detect whether the
+    // source application supports it.
+    let context = match platform::get_selection_context(limit, selection) {
         Ok(context) => context,
         Err(error) => {
             debug!("Failed to capture selection context: {}", error);
@@ -311,70 +327,76 @@ fn capture_context(
         }
     };
 
-    // A fresh copy that contains the selection is the most precise surrounding text available:
-    // it is the exact text the user had on the clipboard, so it wins even when the accessibility
-    // tree already returned a paragraph. On UIA-capable applications such as Chrome this lets the
-    // clipboard channel take part instead of being skipped entirely. When there is no usable copy
-    // the paragraph from the accessibility tree is kept unchanged.
-    if clipboard_allowed {
-        let max_age = Duration::from_secs(CONTEXT_CLIPBOARD_MAX_AGE_SECS.load(Ordering::Relaxed));
-        match clipboard_watch::fresh_change(selection_at, max_age) {
-            // the recorded moment belongs to the text it copied; anything written afterwards leaves
-            // content on the clipboard that the moment does not describe
-            Some(change) if !clipboard_watch::holds_copy(change) => debug!(
-                "Clipboard changed after copy #{}, not used as context",
-                change.sequence
-            ),
-            Some(change) => {
-                // prefer the text this selection already read back as a backup; reading again is
-                // only needed when the selection came from the native path
-                let copied = previous_text
-                    .or_else(|| get_clipboard_text().ok())
-                    .filter(|copied| !copied.trim().is_empty());
-
-                if let Some(copied) = copied {
-                    if let Some(paragraph) = clipboard_context::paragraph_in(&copied, selection, limit)
-                    {
-                        debug!(
-                            "Context recovered from clipboard change #{}",
-                            change.sequence
-                        );
-                        context = prefer_clipboard_paragraph(context, paragraph);
-                    } else {
-                        debug!(
-                            "Clipboard copy #{} cannot locate the selection, not used as context",
-                            change.sequence
-                        );
-                    }
-                } else {
-                    debug!(
-                        "Clipboard copy #{} carries no text, not used as context",
-                        change.sequence
-                    );
-                }
-            }
-            None => debug!(
-                "No clipboard copy within {}s, not used as context",
-                max_age.as_secs()
-            ),
-        }
-    }
-
     debug!("Captured selection context from {:?}", context.app_id);
     context
 }
 
-/// Put a recovered clipboard paragraph into a captured context.
+/// Capture surrounding text from a copy the user made shortly before the selection.
 ///
-/// The copy is the exact text the user had on the clipboard and contains the selection, so it is
-/// preferred over any paragraph the accessibility tree returned. Keeping this as a small function
-/// makes the precedence testable without opening the clipboard or the accessibility tree.
+/// A fresh copy that contains the selection is the exact text the user had on the clipboard, so a
+/// usable copy is the only source of surrounding text here. When no usable copy exists the
+/// paragraph stays empty.
 ///
-/// @param context - context already captured from the platform
-/// @param paragraph - surrounding text recovered from the clipboard copy
-/// @returns the context with the clipboard paragraph installed
-fn prefer_clipboard_paragraph(mut context: SelectionContext, paragraph: String) -> SelectionContext {
-    context.paragraph = paragraph;
+/// @param selection - selected text, used to locate it inside the copy
+/// @param previous_text - text the clipboard held before the selection copy, if any
+/// @param selection_at - moment the user made the selection
+/// @param limit - maximum characters kept from the copied text
+/// @param clipboard_allowed - whether the clipboard channel is enabled by the settings
+/// @returns captured context, with empty fields when nothing could be read
+fn capture_clipboard_context(
+    selection: &str,
+    previous_text: Option<String>,
+    selection_at: Instant,
+    limit: usize,
+    clipboard_allowed: bool,
+) -> SelectionContext {
+    let mut context = SelectionContext {
+        app_id: platform::get_frontmost_app_id().unwrap_or_default(),
+        ..SelectionContext::default()
+    };
+
+    if !clipboard_allowed {
+        return context;
+    }
+
+    let max_age = Duration::from_secs(CONTEXT_CLIPBOARD_MAX_AGE_SECS.load(Ordering::Relaxed));
+    match clipboard_watch::fresh_change(selection_at, max_age) {
+        // the recorded moment belongs to the text it copied; anything written afterwards leaves
+        // content on the clipboard that the moment does not describe
+        Some(change) if !clipboard_watch::holds_copy(change) => debug!(
+            "Clipboard changed after copy #{}, not used as context",
+            change.sequence
+        ),
+        Some(change) => {
+            // prefer the text this selection already read back as a backup; reading again is
+            // only needed when the selection came from the native path
+            let copied = previous_text
+                .or_else(|| get_clipboard_text().ok())
+                .filter(|copied| !copied.trim().is_empty());
+
+            if let Some(copied) = copied {
+                if let Some(paragraph) = clipboard_context::paragraph_in(&copied, selection, limit) {
+                    debug!("Context recovered from clipboard change #{}", change.sequence);
+                    context.paragraph = paragraph;
+                } else {
+                    debug!(
+                        "Clipboard copy #{} cannot locate the selection, not used as context",
+                        change.sequence
+                    );
+                }
+            } else {
+                debug!(
+                    "Clipboard copy #{} carries no text, not used as context",
+                    change.sequence
+                );
+            }
+        }
+        None => debug!(
+            "No clipboard copy within {}s, not used as context",
+            max_age.as_secs()
+        ),
+    }
+
     context
 }
 
@@ -383,37 +405,14 @@ mod context_tests {
     use super::*;
 
     #[test]
-    fn a_clipboard_paragraph_overrides_the_accessibility_paragraph() {
-        let context = SelectionContext {
-            app_id: "chrome.exe".into(),
-            title: "An article - Chrome".into(),
-            url: "https://example.com/article".into(),
-            paragraph: "UIA paragraph around the selection".into(),
-        };
-
-        let merged = prefer_clipboard_paragraph(
-            context,
-            "The exact copied sentence around the selection".into(),
-        );
-
-        assert_eq!(
-            merged.paragraph,
-            "The exact copied sentence around the selection"
-        );
-        // only the surrounding text changes; the source application identity is still UIA's
-        assert_eq!(merged.app_id, "chrome.exe");
-        assert_eq!(merged.url, "https://example.com/article");
-    }
-
-    #[test]
-    fn a_usable_copy_is_found_even_when_the_platform_paragraph_exists() {
+    fn a_usable_copy_is_found_even_when_the_selection_came_from_native_api() {
         let copied = "A longer copied sentence that contains the selected words along with context";
         let selection = "selected words";
         let paragraph = clipboard_context::paragraph_in(copied, selection, 60);
 
         assert!(
             paragraph.as_deref().is_some_and(|text| text.contains(selection)),
-            "a copied sentence must still be usable as context when the platform has a paragraph"
+            "a copied sentence must still be usable as context from the native selection path"
         );
     }
 }
@@ -442,6 +441,27 @@ pub async fn get_selection_context() -> Result<SelectionContext, AppError> {
 pub fn set_context_limit(limit: usize) -> Result<(), AppError> {
     let limit = limit.clamp(0, platform::CONTEXT_TEXT_LIMIT_MAX);
     CONTEXT_LIMIT.store(limit, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Select where surrounding text comes from.
+///
+/// Accessibility and clipboard are exclusive: choosing one stops reading the other, and no attempt
+/// is made to detect whether the source application supports the chosen source.
+///
+/// @param source - "accessibility" (UIA/AX) or "clipboard"
+#[tauri::command]
+pub fn set_context_source(source: String) -> Result<(), AppError> {
+    let source = if source == "clipboard" {
+        CONTEXT_SOURCE_CLIPBOARD
+    } else {
+        CONTEXT_SOURCE_ACCESSIBILITY
+    };
+    CONTEXT_SOURCE.store(source, Ordering::Relaxed);
+    // switch away from the clipboard channel must not leave an observed copy behind
+    if source != CONTEXT_SOURCE_CLIPBOARD {
+        clipboard_watch::clear();
+    }
     Ok(())
 }
 
