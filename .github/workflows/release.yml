@@ -9,7 +9,23 @@ jobs:
   publish-tauri:
     permissions:
       contents: write
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      # Every platform updates the same latest.json release asset.
+      max-parallel: 1
+      matrix:
+        include:
+          - platform: 'macos-latest' # for Arm based macs (M1 and above).
+            delta_target: darwin-aarch64
+            args: '--target aarch64-apple-darwin'
+          - platform: 'macos-latest' # for Intel based macs.
+            delta_target: darwin-x86_64
+            args: '--target x86_64-apple-darwin'
+          - platform: 'windows-latest'
+            delta_target: windows-x86_64
+            args: ''
+
+    runs-on: ${{ matrix.platform }}
     env:
       NODE_OPTIONS: --max_old_space_size=4096
     steps:
@@ -68,6 +84,9 @@ jobs:
 
       - name: setup rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          # Those targets are only used on macos runners so it's in an `if` to slightly speed up windows and linux builds.
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: install pnpm
         run: npm install -g pnpm@latest-11
@@ -86,3 +105,14 @@ jobs:
           releaseBody: ${{ steps.changelog.outputs.changelog }}
           releaseDraft: true
           prerelease: false
+          args: ${{ matrix.args }}
+
+      - name: Build, verify and publish the incremental update
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          DELTA_TARGET: ${{ matrix.delta_target }}
+        shell: bash
+        run: python3 scripts/release_delta.py "$DELTA_TARGET" "$RELEASE_TAG"

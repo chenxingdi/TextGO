@@ -1,7 +1,8 @@
 use crate::clipboard_context;
 use crate::clipboard_watch;
 use crate::commands::clipboard::{
-    capture_automatic_clipboard, get_clipboard_text, with_clipboard_backup, CopyGuard,
+    capture_automatic_clipboard, get_clipboard_text_sync, read_clipboard_selection, CopyGuard,
+    ReadStart,
 };
 use crate::commands::keyboard::{configured_copy_insert, send_copy_keys_with};
 use crate::commands::shortcut::ShortcutHandlerGuard;
@@ -38,9 +39,6 @@ const CONTEXT_READ_BUDGET: Duration = Duration::from_millis(1500);
 
 // poll interval while waiting for a capture to finish
 const CONTEXT_WAIT_INTERVAL: Duration = Duration::from_millis(5);
-
-// how often a copy waits for the clipboard counter to move
-const CLIPBOARD_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 // copy combination that produced text last, so it is tried first on the next selection
 const COPY_COMBINATION_UNKNOWN: u8 = u8::MAX;
@@ -91,6 +89,9 @@ pub(crate) async fn read_selection(
     // Ordinary reads keep the existing suspension. An automatic read must still see
     // the physical third click while a double-click copy is being processed.
     let _guard = (!guard.is_automatic()).then(ShortcutHandlerGuard::suspend);
+    // A manual copy from here on is of the selection being read, and a fallback keeps it.
+    // Automatic reads track manual copies in their own capture.
+    let start = (!guard.is_automatic()).then(ReadStart::now);
     if !guard.can_read() {
         return Ok(Some(String::new()));
     }
@@ -104,10 +105,14 @@ pub(crate) async fn read_selection(
     let automatic = guard.is_automatic();
     if let Some(text) = native_result(platform::get_selection(automatic).ok().flatten(), automatic)
     {
-        guard.cache_selection(None);
+        guard.forget_selection();
         // Read the old clipboard before an automatic copy replaces it with the selection, so a
         // clipboard-context capture can still find the paragraph the user copied earlier.
-        let previous_text = clipboard_allowed.then(get_clipboard_text).and_then(Result::ok);
+        let previous_text = if clipboard_allowed {
+            get_clipboard_text().await.ok()
+        } else {
+            None
+        };
         if should_copy_selection(automatic, &text) {
             let selected = text.clone();
             match guard
@@ -143,8 +148,11 @@ pub(crate) async fn read_selection(
     // the application identifier decides how long its copies have to be waited for and which
     // surrounding-text channels are worth trying; the lookup costs well under a millisecond
     let app_id = platform::get_frontmost_app_id().unwrap_or_default();
-    let previous_text = get_clipboard_text().ok().filter(|text| !text.is_empty());
-    let Some(text) = get_selection_fallback(app, mouse, &app_id, guard).await? else {
+    let previous_text = get_clipboard_text()
+        .await
+        .ok()
+        .filter(|text| !text.is_empty());
+    let Some(text) = get_selection_fallback(app, mouse, &app_id, guard, start).await? else {
         return Ok(None);
     };
     let text = confirmed_fallback(text, || guard.can_read());
@@ -371,7 +379,7 @@ fn capture_clipboard_context(
             // prefer the text this selection already read back as a backup; reading again is
             // only needed when the selection came from the native path
             let copied = previous_text
-                .or_else(|| get_clipboard_text().ok())
+                .or_else(|| get_clipboard_text_sync().ok())
                 .filter(|copied| !copied.trim().is_empty());
 
             if let Some(copied) = copied {
@@ -494,8 +502,9 @@ async fn get_selection_fallback(
     mouse: bool,
     app_id: &str,
     guard: CopyGuard,
+    start: Option<ReadStart>,
 ) -> Result<Option<String>, AppError> {
-    guard.cache_selection(None);
+    guard.forget_selection();
     if let CopyGuard::Automatic(_, source) = guard {
         // A normal Shift+click often releases Shift just after mouse-up. Give it
         // time before using WM_COPY for controls whose modifiers remain held.
@@ -520,71 +529,77 @@ async fn get_selection_fallback(
         .await;
     }
 
-    let app_id = app_id.to_string();
-    with_clipboard_backup(true, move || {
-        let app_id = app_id.clone();
-        async move {
-        // Qt4 based readers such as GoldenDict ignore Ctrl+C and copy with Ctrl+Insert only, so an
-        // ordinary read tries both combinations. The one that worked last time goes first: starting
-        // with the combination the application ignores costs a full timeout on every selection.
-        let max_wait_ms = MAX_WAIT_TIME.load(Ordering::Relaxed);
-        let timeout = Duration::from_millis(max_wait_ms);
-        let insert = preferred_copy_insert();
-        let configured = copy_selection(&app, mouse, insert, timeout, &app_id, &guard).await;
+    let start = start.unwrap_or_else(ReadStart::now);
+    let max_wait_ms = MAX_WAIT_TIME.load(Ordering::Relaxed);
+    let settle = Duration::from_millis(selection_profile::settle_ms(app_id));
 
-        #[cfg(target_os = "macos")]
-        let selected_text = configured;
-
-        #[cfg(not(target_os = "macos"))]
-        let selected_text = if configured.is_empty() && guard.can_read() {
-            debug!("Preferred copy shortcut produced no text, retrying with the other one");
-            let other = !insert;
-            let text = copy_selection(&app, mouse, other, SECOND_ATTEMPT_WAIT, &app_id, &guard).await;
-            if !text.is_empty() {
-                COPY_COMBINATION.store(u8::from(other), Ordering::Relaxed);
-            }
-            text
-        } else {
-            configured
-        };
-
-        if selected_text.is_empty() {
-            warn!(
-                "Clipboard did not change within {} ms, possibly no text selected",
-                max_wait_ms
-            );
-        } else {
-            guard.cache_selection(Some(&selected_text));
-            // adjust max wait time for next time
-            MAX_WAIT_TIME
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    if current > 200 {
-                        Some((current - 100).max(200))
-                    } else {
-                        Some(current)
-                    }
-                })
-                .ok();
-        }
-
-        Ok(selected_text)
-        }
+    // Qt4 based readers such as GoldenDict ignore Ctrl+C and copy with Ctrl+Insert only, so an
+    // ordinary read tries both combinations. The one that worked last time goes first: starting
+    // with the combination the application ignores costs a full timeout on every selection.
+    let insert = preferred_copy_insert();
+    let selected_text = read_clipboard_selection(guard, start, max_wait_ms, settle, || {
+        let _ = app.run_on_main_thread(move || {
+            let _ = send_copy_keys_with(insert, Some(false), Some(!mouse));
+        });
     })
-    .await
-    .map(Some)
+    .await?;
+
+    #[cfg(not(target_os = "macos"))]
+    let selected_text = if selected_text.is_empty() && guard.can_read() {
+        debug!("Preferred copy shortcut produced no text, retrying with the other one");
+        let other = !insert;
+        let text = read_clipboard_selection(
+            guard,
+            ReadStart::now(),
+            SECOND_ATTEMPT_WAIT.as_millis() as u64,
+            settle,
+            || {
+                let _ = app.run_on_main_thread(move || {
+                    let _ = send_copy_keys_with(other, Some(false), Some(!mouse));
+                });
+            },
+        )
+        .await?;
+        if !text.is_empty() {
+            COPY_COMBINATION.store(u8::from(other), Ordering::Relaxed);
+        }
+        text
+    } else {
+        selected_text
+    };
+    if selected_text.is_empty() {
+        warn!(
+            "Clipboard did not change within {} ms, possibly no text selected",
+            max_wait_ms
+        );
+    } else {
+        MAX_WAIT_TIME
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current > 200).then(|| (current - 100).max(200))
+            })
+            .ok();
+    }
+    Ok(Some(selected_text))
 }
 
 // A sent system shortcut cannot be recalled. Keep the backup until the target
 // publishes its text or the normal copy timeout expires, even if the switch changes.
 pub(super) async fn wait_for_copied_text(
     max_wait_ms: u64,
-    mut read: impl FnMut() -> Result<String, AppError>,
+    check_in_place: bool,
+    mut read: impl FnMut(bool) -> Result<String, AppError>,
     accept: impl FnOnce() -> bool,
 ) -> String {
     const INTERVAL_MS: u64 = 5;
-    for _ in 0..max_wait_ms / INTERVAL_MS {
+    const IN_PLACE_INTERVAL_MS: u64 = 40;
+    let attempts = max_wait_ms / INTERVAL_MS;
+    for attempt in 0..attempts {
         tokio::time::sleep(Duration::from_millis(INTERVAL_MS)).await;
-        if let Ok(text) = read() {
+        // AppKit can update text in place. On Windows leave the clipboard free
+        // for the source, then request delayed rendering once before timing out.
+        let probe_unchanged = attempt + 1 == attempts
+            || (check_in_place && attempt % (IN_PLACE_INTERVAL_MS / INTERVAL_MS) == 0);
+        if let Ok(text) = read(probe_unchanged) {
             if !text.is_empty() {
                 return if accept() { text } else { String::new() };
             }
@@ -609,61 +624,6 @@ impl Drop for AutomaticCopyKeys {
     fn drop(&mut self) {
         AUTOMATIC_COPY_KEYS.store(false, Ordering::Relaxed);
     }
-}
-
-/// Send one copy combination and wait for the clipboard to publish the selection.
-///
-/// @param app - application handle, used to send the keys on the main thread
-/// @param mouse - whether the selection came from a mouse gesture
-/// @param insert - send Ctrl+Insert instead of Ctrl+C; ignored on macOS
-/// @param timeout - how long the clipboard may take to publish the copied text
-/// @param guard - guard describing the current copy generation
-/// @returns copied text, or an empty string when the combination copied nothing
-async fn copy_selection(
-    app: &AppHandle,
-    mouse: bool,
-    insert: bool,
-    timeout: Duration,
-    app_id: &str,
-    guard: &CopyGuard,
-) -> String {
-    // Windows: wait for the clipboard counter to move instead of opening the clipboard. Reading
-    // while a Qt4 reader (GoldenDict) is still publishing is what crashes it, so the sequence
-    // number - a plain Win32 counter that never opens the clipboard - decides when the copy landed.
-    #[cfg(target_os = "windows")]
-    let baseline = platform::clipboard_change_count();
-
-    let _ = app.run_on_main_thread(move || {
-        // mouse-triggered selections don't need to release modifier keys
-        let _ = send_copy_keys_with(insert, Some(false), Some(!mouse));
-    });
-
-    #[cfg(target_os = "windows")]
-    {
-        let deadline = Instant::now() + timeout;
-        let mut published = false;
-        while Instant::now() < deadline {
-            tokio::time::sleep(CLIPBOARD_CHECK_INTERVAL).await;
-            if platform::clipboard_change_count() != baseline {
-                published = true;
-                break;
-            }
-        }
-        if !published {
-            return String::new();
-        }
-
-        // the counter moves before the owner finishes publishing; a browser is readable almost
-        // immediately, a Qt4 reader needs the full wait
-        tokio::time::sleep(Duration::from_millis(selection_profile::settle_ms(app_id))).await;
-    }
-
-    // other platforms keep the older behaviour: poll the clipboard until the selection appears
-    #[cfg(not(target_os = "windows"))]
-    let _ = app_id;
-
-    let max_wait_ms = timeout.as_millis().max(1) as u64;
-    wait_for_copied_text(max_wait_ms, get_clipboard_text, || guard.can_read()).await
 }
 
 /// Whether the next copy attempt should send Ctrl+Insert.
