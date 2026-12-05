@@ -83,8 +83,8 @@ pub(crate) async fn read_selection(
 
     // The selected source is the only switch for the clipboard channel: choosing Clipboard both
     // enables it and means no separate enable toggle is needed.
-    let clipboard_allowed = CONTEXT_SOURCE.load(Ordering::Relaxed) == CONTEXT_SOURCE_CLIPBOARD
-        && CONTEXT_LIMIT.load(Ordering::Relaxed) > 0;
+    let clipboard_source = CONTEXT_SOURCE.load(Ordering::Relaxed) == CONTEXT_SOURCE_CLIPBOARD;
+    let clipboard_allowed = clipboard_source && CONTEXT_LIMIT.load(Ordering::Relaxed) > 0;
 
     // Ordinary reads keep the existing suspension. An automatic read must still see
     // the physical third click while a double-click copy is being processed.
@@ -101,40 +101,50 @@ pub(crate) async fn read_selection(
         *cache = None;
     }
 
-    // try using platform native API to get selected text first
+    // Try the platform native API first, except when the user chose the clipboard as the context
+    // source and clipboard fallback can still return the selection. A reader such as GoldenDict
+    // publishes no UIA TextPattern: probing the accessibility tree on every selection only delays
+    // the toolbar before the clipboard copy that actually returns the text. Skip that probe when
+    // the fallback is available; keep it when the fallback is off, since native is then the only
+    // way to read the selection.
     let automatic = guard.is_automatic();
-    if let Some(text) = native_result(platform::get_selection(automatic).ok().flatten(), automatic)
-    {
-        guard.forget_selection();
-        // Read the old clipboard before an automatic copy replaces it with the selection, so a
-        // clipboard-context capture can still find the paragraph the user copied earlier.
-        let previous_text = if clipboard_allowed {
-            get_clipboard_text().await.ok()
-        } else {
-            None
-        };
-        if should_copy_selection(automatic, &text) {
-            let selected = text.clone();
-            match guard
-                .update_clipboard(move |clipboard| Ok(clipboard.set_text(selected)?))
-                .await
-            {
-                Ok(false) => return Ok(Some(String::new())),
-                Err(e) => warn!("Failed to copy selected text to clipboard: {e}"),
-                Ok(true) => (),
+    let prefer_native = !(clipboard_source && FORCE_GET_SELECTION.load(Ordering::Relaxed));
+    if prefer_native {
+        if let Some(text) =
+            native_result(platform::get_selection(automatic).ok().flatten(), automatic)
+        {
+            guard.forget_selection();
+            // Read the old clipboard before an automatic copy replaces it with the selection, so a
+            // clipboard-context capture can still find the paragraph the user copied earlier.
+            let previous_text = if clipboard_allowed {
+                get_clipboard_text().await.ok()
+            } else {
+                None
+            };
+            if should_copy_selection(automatic, &text) {
+                let selected = text.clone();
+                match guard
+                    .update_clipboard(move |clipboard| Ok(clipboard.set_text(selected)?))
+                    .await
+                {
+                    Ok(false) => return Ok(Some(String::new())),
+                    Err(e) => warn!("Failed to copy selected text to clipboard: {e}"),
+                    Ok(true) => (),
+                }
             }
-        }
 
-        // Capturing the surrounding text must not depend on how the selection was triggered.
-        // An ordinary keyboard read uses CopyGuard::ordinary(), so gating this on
-        // should_copy_selection would skip accessibility's paragraph and leave the popup without
-        // context.
-        if text.is_empty() {
+            // Capturing the surrounding text must not depend on how the selection was triggered.
+            // An ordinary keyboard read uses CopyGuard::ordinary(), so gating this on
+            // should_copy_selection would skip accessibility's paragraph and leave the popup without
+            // context.
+            if text.is_empty() {
+                return Ok(Some(text));
+            }
+            let app_id = platform::get_frontmost_app_id().unwrap_or_default();
+            let text =
+                with_context(text, previous_text, selection_at, clipboard_allowed, &app_id).await;
             return Ok(Some(text));
         }
-        let app_id = platform::get_frontmost_app_id().unwrap_or_default();
-        let text = with_context(text, previous_text, selection_at, clipboard_allowed, &app_id).await;
-        return Ok(Some(text));
     }
 
     // if force get selection is disabled, skip clipboard fallback
