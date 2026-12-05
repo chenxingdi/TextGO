@@ -185,8 +185,6 @@
   "context_auto_inject_tip": "在这条 AI 动作的系统提示词末尾追加上下文说明。关闭时仅能通过自定义模板变量使用上下文。",
   "context_display": "在弹窗中显示上下文",
   "context_display_tip": "在 AI 回复上方显示本次是否采集到上下文，有上下文时可展开查看。关闭后整行不再显示。",
-  "context_clipboard": "剪贴板作为上下文",
-  "context_clipboard_tip": "当选定的上下文来源为剪贴板时，划词前刚复制过的内容只要在有效时长内就会作为上下文。文本只保存在内存中，并会随请求发送给模型。",
   "context_clipboard_age": "有效时长",
   "context_clipboard_age_tip": "超过这个时长的复制内容不会被当作上下文。",
   "context_clipboard_age_10": "10 秒",

@@ -10,9 +10,9 @@ use crate::error::AppError;
 use crate::platform::{self, SelectionContext};
 use crate::selection_profile;
 use crate::{
-    CONTEXT_CLIPBOARD, CONTEXT_CLIPBOARD_AGE_MAX, CONTEXT_CLIPBOARD_AGE_MIN,
-    CONTEXT_CLIPBOARD_MAX_AGE_SECS, CONTEXT_FINISHED, CONTEXT_GENERATION, CONTEXT_LIMIT,
-    CONTEXT_SOURCE, CONTEXT_SOURCE_ACCESSIBILITY, CONTEXT_SOURCE_CLIPBOARD, FORCE_GET_SELECTION,
+    CONTEXT_CLIPBOARD_AGE_MAX, CONTEXT_CLIPBOARD_AGE_MIN, CONTEXT_CLIPBOARD_MAX_AGE_SECS,
+    CONTEXT_FINISHED, CONTEXT_GENERATION, CONTEXT_LIMIT, CONTEXT_SOURCE,
+    CONTEXT_SOURCE_ACCESSIBILITY, CONTEXT_SOURCE_CLIPBOARD, FORCE_GET_SELECTION,
     SELECTION_CONTEXT_CACHE,
 };
 use clipboard_rs::Clipboard;
@@ -81,9 +81,9 @@ pub(crate) async fn read_selection(
     // must not be mistaken for a copy the user made
     let _observation = clipboard_watch::suspend_observation();
 
-    // the clipboard channel is only read when it is the selected context source
+    // The selected source is the only switch for the clipboard channel: choosing Clipboard both
+    // enables it and means no separate enable toggle is needed.
     let clipboard_allowed = CONTEXT_SOURCE.load(Ordering::Relaxed) == CONTEXT_SOURCE_CLIPBOARD
-        && CONTEXT_CLIPBOARD.load(Ordering::Relaxed)
         && CONTEXT_LIMIT.load(Ordering::Relaxed) > 0;
 
     // Ordinary reads keep the existing suspension. An automatic read must still see
@@ -468,19 +468,6 @@ pub fn set_context_source(source: String) -> Result<(), AppError> {
     CONTEXT_SOURCE.store(source, Ordering::Relaxed);
     // switch away from the clipboard channel must not leave an observed copy behind
     if source != CONTEXT_SOURCE_CLIPBOARD {
-        clipboard_watch::clear();
-    }
-    Ok(())
-}
-
-/// Enable or disable using clipboard copies as surrounding text.
-///
-/// @param enabled - whether copies made just before a selection may provide context
-#[tauri::command]
-pub fn set_context_clipboard(enabled: bool) -> Result<(), AppError> {
-    CONTEXT_CLIPBOARD.store(enabled, Ordering::Relaxed);
-    if !enabled {
-        // turning the channel off must not leave an observed copy behind
         clipboard_watch::clear();
     }
     Ok(())

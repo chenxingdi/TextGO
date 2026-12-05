@@ -401,13 +401,6 @@ export const contextSource = persisted<'accessibility' | 'clipboard'>('contextSo
 // whether the captured context is shown above the AI response in the popup
 export const smartContextDisplay = persisted<boolean>('smartContextDisplay', true);
 
-// whether a copy made shortly before the selection may provide the surrounding text
-export const contextClipboard = persisted<boolean>('contextClipboard', true, {
-  onchange: (enabled) => {
-    invoke('set_context_clipboard', { enabled });
-  }
-});
-
 // how long a clipboard copy stays usable as surrounding text
 export const contextClipboardMaxAge = persisted<number>('contextClipboardMaxAge', CONTEXT_CLIPBOARD_AGE.default, {
   onload: (seconds) => {

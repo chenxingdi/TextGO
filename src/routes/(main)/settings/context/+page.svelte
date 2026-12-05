@@ -6,7 +6,6 @@
   import { CONTEXT_CLIPBOARD_AGE, CONTEXT_TEXT_LIMIT } from '$lib/constants';
   import { m } from '$lib/paraglide/messages';
   import {
-    contextClipboard,
     contextClipboardMaxAge,
     contextSource,
     smartContext,
@@ -55,14 +54,6 @@
     </fieldset>
     <div class="divider my-0 opacity-60"></div>
     <fieldset class="flex items-center justify-between gap-1">
-      <Label tip={m.context_clipboard_tip()} tipPlacement="duplex">{m.context_clipboard()}</Label>
-      <Toggle
-        bind:value={contextClipboard.current}
-        disabled={!smartContext.current || contextSource.current !== 'clipboard'}
-      />
-    </fieldset>
-    <div class="divider my-0 opacity-60"></div>
-    <fieldset class="flex items-center justify-between gap-1">
       <Label inline tip={m.context_clipboard_age_tip()} tipPlacement="duplex">
         {m.context_clipboard_age()}
       </Label>
@@ -74,7 +65,7 @@
         ]}
         bind:value={contextClipboardMaxAge.current}
         class="w-28 select-sm"
-        disabled={!smartContext.current || contextSource.current !== 'clipboard' || !contextClipboard.current}
+        disabled={!smartContext.current || contextSource.current !== 'clipboard'}
       />
     </fieldset>
     <div class="divider my-0 opacity-60"></div>

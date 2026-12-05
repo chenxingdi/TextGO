@@ -185,8 +185,6 @@
   "context_auto_inject_tip": "Appends a context section to the system prompt of this AI action. Leave it off to use the context variables in your own template only.",
   "context_display": "Show Context in Popup",
   "context_display_tip": "Shows whether the context was captured above the AI response and lets you expand the captured text. Turn this off to hide the row entirely.",
-  "context_clipboard": "Clipboard as Context",
-  "context_clipboard_tip": "When Clipboard is the selected context source, a copy you made just before the selection is used as context while it is still within the valid window. Text is kept in memory only and is sent to the model with the request.",
   "context_clipboard_age": "Valid Window",
   "context_clipboard_age_tip": "A copy older than this is never used as context.",
   "context_clipboard_age_10": "10 seconds",

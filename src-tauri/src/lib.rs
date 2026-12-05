@@ -103,9 +103,6 @@ pub static CONTEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 // generation of the selection context capture that finished last
 pub static CONTEXT_FINISHED: AtomicU64 = AtomicU64::new(0);
 
-// whether a copy made shortly before the selection may provide surrounding text
-pub static CONTEXT_CLIPBOARD: AtomicBool = AtomicBool::new(true);
-
 // how long a clipboard copy stays usable as surrounding text, in seconds
 pub static CONTEXT_CLIPBOARD_MAX_AGE_SECS: AtomicU64 = AtomicU64::new(30);
 
@@ -341,7 +338,6 @@ pub fn run() {
             get_selection_context,
             set_context_limit,
             set_context_source,
-            set_context_clipboard,
             set_context_clipboard_max_age,
             get_clipboard_text,
             copy_text,
@@ -429,19 +425,14 @@ fn setup_app(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // load the clipboard context setting before the monitor starts, including when the main window
+    // load the clipboard validity window before the monitor starts, including when the main window
     // stays hidden in the tray and therefore never syncs it
     if let Ok(store) = app.store(SETTINGS_STORE) {
-        let enabled = store
-            .get("contextClipboard")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(true);
         let seconds = store
             .get("contextClipboardMaxAge")
             .and_then(|value| value.as_u64())
             .unwrap_or(CONTEXT_CLIPBOARD_AGE_DEFAULT)
             .clamp(CONTEXT_CLIPBOARD_AGE_MIN, CONTEXT_CLIPBOARD_AGE_MAX);
-        CONTEXT_CLIPBOARD.store(enabled, Ordering::Relaxed);
         CONTEXT_CLIPBOARD_MAX_AGE_SECS.store(seconds, Ordering::Relaxed);
     }
 
