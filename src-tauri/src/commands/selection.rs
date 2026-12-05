@@ -1,8 +1,8 @@
 use crate::clipboard_context;
 use crate::clipboard_watch;
 use crate::commands::clipboard::{
-    capture_automatic_clipboard, get_clipboard_text_sync, read_clipboard_selection, CopyGuard,
-    ReadStart,
+    capture_automatic_clipboard, get_clipboard_text, get_clipboard_text_sync,
+    read_clipboard_selection, CopyGuard, ReadStart,
 };
 use crate::commands::keyboard::{configured_copy_insert, send_copy_keys_with};
 use crate::commands::shortcut::ShortcutHandlerGuard;

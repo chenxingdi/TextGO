@@ -417,8 +417,8 @@ fn setup_app(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 
         let source = store
             .get("contextSource")
-            .and_then(|value| value.as_str())
-            .unwrap_or("clipboard");
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "clipboard".to_owned());
         CONTEXT_SOURCE.store(
             if source == "clipboard" {
                 CONTEXT_SOURCE_CLIPBOARD
