@@ -188,6 +188,7 @@ fn is_cjk(c: char) -> bool {
 /// Recognize text in a pinned capture.
 ///
 /// `engine` is `system` (Apple Vision / Windows.Media.Ocr) or `paddle_builtin` (bundled PP-OCRv6 models).
+/// `model` selects the built-in PaddleOCR size, `tiny` or `small`; other engines ignore it.
 /// `language` is the BCP-47 tag Windows OCR reads; without one, or when it is no longer installed,
 /// Windows uses the user's profile languages. Other engines choose languages themselves.
 /// Fails if `capture_id` is no longer pinned, so results never belong to another screenshot.
@@ -197,13 +198,14 @@ pub async fn recognize_captured_image(
     engine: String,
     capture_id: u64,
     language: Option<String>,
+    model: Option<String>,
 ) -> Result<OcrResult, AppError> {
     let image = captured_image(capture_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let started = Instant::now();
         let result = match engine.as_str() {
             "system" => recognize_system(&image, language.as_deref()),
-            "paddle_builtin" => builtin::recognize(&image),
+            "paddle_builtin" => builtin::recognize(&image, model.as_deref()),
             other => Err(format!("Unsupported OCR engine: {}", other).into()),
         };
         debug!("Recognized with {} OCR in {:?}", engine, started.elapsed());
@@ -242,7 +244,7 @@ pub async fn get_ocr_languages() -> Result<Vec<OcrLanguage>, AppError> {
 ///
 /// Apple Vision needs 10-20 seconds for this on Intel Macs. Blocks the calling thread and
 /// does nothing if the engine has already been warmed up.
-pub fn warm_up_ocr(engine: &str, language: Option<&str>) {
+pub fn warm_up_ocr(engine: &str, language: Option<&str>, model: Option<&str>) {
     let builtin = engine == "paddle_builtin";
     let warmed = if builtin {
         &BUILTIN_WARMED
@@ -254,7 +256,7 @@ pub fn warm_up_ocr(engine: &str, language: Option<&str>) {
     }
     let started = Instant::now();
     let result = if builtin {
-        builtin::recognize(WARM_UP_IMAGE)
+        builtin::recognize(WARM_UP_IMAGE, model)
     } else {
         recognize_system(WARM_UP_IMAGE, language)
     };
@@ -314,7 +316,7 @@ fn join_words<S: AsRef<str>>(words: &[S]) -> String {
     text
 }
 
-/// PaddleOCR running in-process on the bundled PP-OCRv6 tiny models.
+/// PaddleOCR running in-process on the bundled PP-OCRv6 models.
 ///
 /// Inference uses pure-Rust tract, so it needs no native runtime on any platform.
 mod builtin {
@@ -327,11 +329,27 @@ mod builtin {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    // models and their PaddleOCR configs (the recognition config holds the dictionary)
-    const DET_MODEL: &[u8] = include_bytes!("../../models/pp-ocrv6-tiny/det.onnx");
-    const DET_CONFIG: &str = include_str!("../../models/pp-ocrv6-tiny/det.yml");
-    const REC_MODEL: &[u8] = include_bytes!("../../models/pp-ocrv6-tiny/rec.onnx");
-    const REC_CONFIG: &str = include_str!("../../models/pp-ocrv6-tiny/rec.yml");
+    // both models and their PaddleOCR configs are embedded at compile time; the recognition
+    // config holds the dictionary, so the engine recognizes its scripts without a language tag
+    struct ModelFiles {
+        det: &'static [u8],
+        det_config: &'static str,
+        rec: &'static [u8],
+        rec_config: &'static str,
+    }
+
+    const SMALL: ModelFiles = ModelFiles {
+        det: include_bytes!("../../models/pp-ocrv6-small/det.onnx"),
+        det_config: include_str!("../../models/pp-ocrv6-small/det.yml"),
+        rec: include_bytes!("../../models/pp-ocrv6-small/rec.onnx"),
+        rec_config: include_str!("../../models/pp-ocrv6-small/rec.yml"),
+    };
+    const TINY: ModelFiles = ModelFiles {
+        det: include_bytes!("../../models/pp-ocrv6-tiny/det.onnx"),
+        det_config: include_str!("../../models/pp-ocrv6-tiny/det.yml"),
+        rec: include_bytes!("../../models/pp-ocrv6-tiny/rec.onnx"),
+        rec_config: include_str!("../../models/pp-ocrv6-tiny/rec.yml"),
+    };
 
     // compiled inference plans kept for detection (one per image size) and recognition (one per
     // line width); each holds its own copy of the weights, and a new capture rarely has the size
@@ -355,18 +373,23 @@ mod builtin {
     // (under a second on an Intel Mac) and needs about 80 MB more while it runs
     const DET_LIMIT: u32 = 2048;
 
-    // loaded on first use and kept while OCR is in use
-    static ENGINE: Mutex<Option<OcrEngine>> = Mutex::new(None);
+    // loaded on first use and kept while OCR is in use; the name lets a settings change replace it
+    static ENGINE: Mutex<Option<(String, OcrEngine)>> = Mutex::new(None);
 
     // bumped by every recognition, so a pending idle release can tell the engine was used since
     static LAST_USE: AtomicU64 = AtomicU64::new(0);
 
-    fn build_engine() -> Result<OcrEngine, AppError> {
+    fn build_engine(model: Option<&str>) -> Result<OcrEngine, AppError> {
+        let files = match model.unwrap_or("small") {
+            "tiny" => &TINY,
+            "small" => &SMALL,
+            other => return Err(format!("Unsupported PaddleOCR model: {}", other).into()),
+        };
         OcrEngineBuilder::new()
-            .det_model_bytes(DET_MODEL)
-            .det_config_yaml(DET_CONFIG)
-            .rec_model_bytes(REC_MODEL)
-            .rec_config_yaml(REC_CONFIG)
+            .det_model_bytes(files.det)
+            .det_config_yaml(files.det_config)
+            .rec_model_bytes(files.rec)
+            .rec_config_yaml(files.rec_config)
             .det_limit_type(DetLimitType::Max)
             .det_limit_side_len(DET_LIMIT)
             .plan_cache_capacity(DET_PLAN_CACHE, REC_PLAN_CACHE)
@@ -464,8 +487,9 @@ mod builtin {
     }
 
     /// Recognize text with the built-in PaddleOCR engine.
-    pub fn recognize(image: &[u8]) -> Result<OcrResult, AppError> {
+    pub fn recognize(image: &[u8], model: Option<&str>) -> Result<OcrResult, AppError> {
         let padded = pad(image)?;
+        let model_name = model.unwrap_or("small");
         let mut engine = ENGINE.lock().unwrap_or_else(|poisoned| {
             // a panic inside the models left the engine in an unknown state; load it again
             ENGINE.clear_poison();
@@ -473,12 +497,16 @@ mod builtin {
             *engine = None;
             engine
         });
-        if engine.is_none() {
-            *engine = Some(build_engine()?);
+        if engine
+            .as_ref()
+            .is_none_or(|(loaded, _)| loaded != model_name)
+        {
+            *engine = Some((model_name.to_string(), build_engine(Some(model_name))?));
         }
         let results = engine
             .as_ref()
             .ok_or("Built-in PaddleOCR is not loaded")?
+            .1
             .run_from_image(&padded.image);
         // scheduled while the engine is still locked, so the release cannot slip in before
         schedule_idle_release();
@@ -519,7 +547,7 @@ mod builtin {
         #[test]
         fn bundled_models_recognize_lines_with_positions() {
             // 640x200 image with three lines of 14pt text at about 2x scale
-            let result = super::recognize(super::super::WARM_UP_IMAGE)
+            let result = super::recognize(super::super::WARM_UP_IMAGE, None)
                 .expect("built-in PaddleOCR should run");
             let texts: Vec<&str> = result.lines.iter().map(|line| line.text.as_str()).collect();
             assert_eq!(
@@ -545,7 +573,9 @@ mod builtin {
         fn tightly_captured_lines_are_recognized() {
             let image = image::load_from_memory(super::super::WARM_UP_IMAGE).unwrap();
             let gray = image.to_luma8();
-            let lines = super::recognize(super::super::WARM_UP_IMAGE).unwrap().lines;
+            let lines = super::recognize(super::super::WARM_UP_IMAGE, None)
+                .unwrap()
+                .lines;
             assert_eq!(lines.len(), 3);
             for line in lines {
                 // capture the line right at the edges of its dark text
@@ -568,7 +598,7 @@ mod builtin {
                     )
                     .unwrap();
 
-                let result = super::recognize(&capture).unwrap();
+                let result = super::recognize(&capture, None).unwrap();
                 assert_eq!(result.text, line.text, "{width}x{height} capture");
                 // the box stays within the capture
                 let found = &result.lines[0];
@@ -601,9 +631,9 @@ mod builtin {
             let mut capture = image::RgbImage::from_pixel(5088, 688, super::border_color(&text));
             image::imageops::replace(&mut capture, &text, 40, 260);
 
-            let alone = super::recognize(&encode(&text)).unwrap();
+            let alone = super::recognize(&encode(&text), None).unwrap();
             assert_eq!(alone.lines.len(), 3, "{:?}", alone.text);
-            let wide = super::recognize(&encode(&capture)).unwrap();
+            let wide = super::recognize(&encode(&capture), None).unwrap();
             // look-alike glyphs such as O and 0 may be read differently from the tight capture,
             // but scaling the wide capture down for detection must not lose lines or characters
             let lengths = |result: &super::super::OcrResult| -> Vec<usize> {

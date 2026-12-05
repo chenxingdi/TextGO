@@ -1,4 +1,4 @@
-import { ocrEngine, ocrLanguage } from '$lib/stores.svelte';
+import { ocrEngine, ocrLanguage, paddleModel } from '$lib/stores.svelte';
 import type { OcrResult } from '$lib/types';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -9,11 +9,13 @@ import { invoke } from '@tauri-apps/api/core';
  * @returns recognized text, one detected line per row, and the position of each line
  */
 export async function recognizeCapture(captureId: number): Promise<OcrResult> {
-  await Promise.all([ocrEngine.ready, ocrLanguage.ready]);
+  await Promise.all([ocrEngine.ready, ocrLanguage.ready, paddleModel.ready]);
+  const engine = ocrEngine.current === 'paddle_builtin' ? 'paddle_builtin' : 'system';
   return invoke<OcrResult>('recognize_captured_image', {
-    engine: ocrEngine.current === 'paddle_builtin' ? 'paddle_builtin' : 'system',
+    engine,
     captureId,
-    // only Windows OCR reads it; the other engines choose languages themselves
-    language: ocrLanguage.current || null
+    // only Windows OCR takes a language; Apple Vision and PaddleOCR detect it automatically
+    language: engine === 'system' ? ocrLanguage.current || null : null,
+    model: paddleModel.current
   });
 }

@@ -19,6 +19,7 @@ import type {
   Entry,
   Model,
   OcrEngine,
+  PaddleModel,
   Predicate,
   Prompt,
   Regexp,
@@ -451,6 +452,9 @@ export const lmstudioHost = persisted<string>('lmstudioHost', '');
 
 // screenshot OCR engine
 export const ocrEngine = persisted<OcrEngine>('ocrEngine', 'system');
+
+// PaddleOCR model size; switching reloads the embedded models
+export const paddleModel = persisted<PaddleModel>('paddleModel', 'small');
 
 // language Windows OCR reads as a BCP-47 tag; empty uses the user's profile languages
 export const ocrLanguage = persisted<string>('ocrLanguage', '');

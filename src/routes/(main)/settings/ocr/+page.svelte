@@ -4,7 +4,7 @@
   import Setting from '$lib/components/Setting.svelte';
   import Toggle from '$lib/components/Toggle.svelte';
   import { m } from '$lib/paraglide/messages';
-  import { ocrAutoRecognize, ocrEngine, ocrLanguage } from '$lib/stores.svelte';
+  import { ocrAutoRecognize, ocrEngine, ocrLanguage, paddleModel } from '$lib/stores.svelte';
   import type { Option } from '$lib/types';
   import { invoke } from '@tauri-apps/api/core';
   import { type } from '@tauri-apps/plugin-os';
@@ -63,6 +63,20 @@
         class="w-36 select-sm"
       />
     </fieldset>
+    {#if ocrEngine.current === 'paddle_builtin'}
+      <div class="divider my-0 opacity-60"></div>
+      <fieldset class="flex min-w-0 items-center justify-between gap-1">
+        <Label inline tip={m.ocr_model_explain()} tipPlacement="duplex">{m.ocr_model()}</Label>
+        <Select
+          options={[
+            { value: 'tiny', label: m.ocr_model_tiny() },
+            { value: 'small', label: m.ocr_model_small() }
+          ]}
+          bind:value={paddleModel.current}
+          class="w-36 select-sm"
+        />
+      </fieldset>
+    {/if}
     {#if osType === 'windows' && ocrEngine.current === 'system'}
       <div class="divider my-0 opacity-60"></div>
       <fieldset class="flex min-w-0 items-center justify-between gap-1">

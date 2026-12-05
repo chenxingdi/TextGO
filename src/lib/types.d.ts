@@ -247,6 +247,11 @@ export type Shortcut = {
 export type OcrEngine = 'system' | 'paddle_builtin';
 
 /**
+ * Built-in PaddleOCR model size.
+ */
+export type PaddleModel = 'tiny' | 'small';
+
+/**
  * Recognized text line in captured image pixels.
  *
  * The box is unrotated; `angle` rotates it clockwise in degrees around its center.

@@ -354,8 +354,9 @@ pub fn warm_up_ocr_engine(app: &AppHandle) {
     };
     let engine = setting("ocrEngine").unwrap_or_else(|| "system".to_string());
     let language = setting("ocrLanguage");
+    let model = setting("paddleModel");
     tauri::async_runtime::spawn_blocking(move || {
-        super::ocr::warm_up_ocr(&engine, language.as_deref())
+        super::ocr::warm_up_ocr(&engine, language.as_deref(), model.as_deref())
     });
 }
 
