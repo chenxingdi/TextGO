@@ -857,7 +857,8 @@ where
         run(move || {
             let clipboard = CLIPBOARD.lock()?;
             let clipboard = clipboard.as_ref()?;
-            snapshot.restore_if(|| {
+            let _own = clipboard_watch::begin_own_write();
+            let restored = snapshot.restore_if(|| {
                 same_owner_text(clipboard, Some(&temporary_text))
                     && paste_restores_backup(
                         manual_copy_version() != manual,
@@ -865,6 +866,9 @@ where
                         platform::clipboard_revision(),
                     )
             })?;
+            if restored.is_some() {
+                clipboard_watch::keep_copy_current();
+            }
             Ok(())
         })?;
     }
@@ -980,12 +984,19 @@ pub(super) async fn read_clipboard_selection(
                 written,
                 &text,
                 || {
-                    // Check again after the native backup has prepared its data for writing.
-                    snapshot.restore_if(|| {
+                    // Putting the backup back is our own write; the monitor must not date it as a
+                    // user copy. If it actually restored, follow the advanced sequence so a copy
+                    // made just before this selection stays valid as surrounding text.
+                    let _own = clipboard_watch::begin_own_write();
+                    let restored = snapshot.restore_if(|| {
                         (text.is_empty() || same_owner_text(clipboard, Some(&text)))
                             && restores_backup(kept_board, written, manual_copy_version() != manual)
                             && expected == platform::clipboard_revision()
-                    })
+                    });
+                    if restored.as_ref().is_ok_and(Option::is_some) {
+                        clipboard_watch::keep_copy_current();
+                    }
+                    restored
                 },
             )?;
             Ok(text)
