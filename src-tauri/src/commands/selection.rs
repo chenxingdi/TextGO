@@ -204,7 +204,7 @@ fn take_manual_context() -> Option<SelectionContext> {
         .ok()
         .and_then(|mut slot| slot.take())?;
     Some(SelectionContext {
-        paragraph: Some(text),
+        paragraph: text,
         ..SelectionContext::default()
     })
 }

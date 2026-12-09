@@ -934,7 +934,7 @@ pub(super) async fn read_clipboard_selection(
     send: impl FnOnce(),
 ) -> Result<String, AppError> {
     clipboard_transaction(async move {
-        let (snapshot, baseline, old_text) = run(|| {
+        let (snapshot, baseline, old_text) = run(move || {
             if !backup_board {
                 return Ok((None, ReadStart::sample(), None));
             }
