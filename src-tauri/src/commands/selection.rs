@@ -1,20 +1,13 @@
-use crate::clipboard_context;
 use crate::clipboard_watch;
 use crate::commands::clipboard::{
-    capture_automatic_clipboard, get_clipboard_text, get_clipboard_text_sync,
-    read_clipboard_selection, CopyGuard, ReadStart,
+    capture_automatic_clipboard, read_clipboard_selection, CopyGuard, ReadStart,
 };
 use crate::commands::keyboard::{configured_copy_insert, send_copy_keys_with};
 use crate::commands::shortcut::ShortcutHandlerGuard;
 use crate::error::AppError;
 use crate::platform::{self, SelectionContext};
 use crate::selection_profile;
-use crate::{
-    CONTEXT_CLIPBOARD_AGE_MAX, CONTEXT_CLIPBOARD_AGE_MIN, CONTEXT_CLIPBOARD_MAX_AGE_SECS,
-    CONTEXT_FINISHED, CONTEXT_GENERATION, CONTEXT_LIMIT, CONTEXT_SOURCE,
-    CONTEXT_SOURCE_ACCESSIBILITY, CONTEXT_SOURCE_CLIPBOARD, FORCE_GET_SELECTION,
-    SELECTION_CONTEXT_CACHE,
-};
+use crate::{CONTEXT_LIMIT, FORCE_GET_SELECTION, MANUAL_CONTEXT, SELECTION_CONTEXT_CACHE};
 use clipboard_rs::Clipboard;
 use log::{debug, warn};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -29,16 +22,6 @@ static MAX_WAIT_TIME: AtomicU64 = AtomicU64::new(COPY_TIMEOUT_MS);
 // it, so this attempt only has to cover a copy that works
 #[cfg(not(target_os = "macos"))]
 const SECOND_ATTEMPT_WAIT: Duration = Duration::from_millis(400);
-
-// how long a selection waits for its context before the popup opens without it; only covers the
-// moment the capture thread needs to record the foreground window and reach the accessibility tree
-const CONTEXT_INLINE_BUDGET: Duration = Duration::from_millis(50);
-
-// how long reading the context waits for a capture that is still running
-const CONTEXT_READ_BUDGET: Duration = Duration::from_millis(1500);
-
-// poll interval while waiting for a capture to finish
-const CONTEXT_WAIT_INTERVAL: Duration = Duration::from_millis(5);
 
 // copy combination that produced text last, so it is tried first on the next selection
 const COPY_COMBINATION_UNKNOWN: u8 = u8::MAX;
@@ -74,17 +57,18 @@ pub(crate) async fn read_selection(
     // here keeps a copy made moments before the selection from being missed
     clipboard_watch::observe_now();
 
-    // the moment the user selected, used to decide whether a copy is still fresh enough
-    let selection_at = Instant::now();
-
     // everything this capture writes (the selection copy and the restore) advances the counter and
     // must not be mistaken for a copy the user made
     let _observation = clipboard_watch::suspend_observation();
 
-    // The selected source is the only switch for the clipboard channel: choosing Clipboard both
-    // enables it and means no separate enable toggle is needed.
-    let clipboard_source = CONTEXT_SOURCE.load(Ordering::Relaxed) == CONTEXT_SOURCE_CLIPBOARD;
-    let clipboard_allowed = clipboard_source && CONTEXT_LIMIT.load(Ordering::Relaxed) > 0;
+    // Manual context is consumed by exactly one selection. Take it before any clipboard work so
+    // the popup for this selection can show it and the AI request can inject it. When context is
+    // disabled the saved text is left in place instead of being silently wasted.
+    let manual_context = if CONTEXT_LIMIT.load(Ordering::Relaxed) > 0 {
+        take_manual_context()
+    } else {
+        None
+    };
 
     // Ordinary reads keep the existing suspension. An automatic read must still see
     // the physical third click while a double-click copy is being processed.
@@ -96,55 +80,39 @@ pub(crate) async fn read_selection(
         return Ok(Some(String::new()));
     }
 
-    // drop the context of the previous selection before looking up the new one
-    if let Ok(mut cache) = SELECTION_CONTEXT_CACHE.lock() {
-        *cache = None;
+    // Drop the context of the previous selection before looking up the new one. A manual context
+    // stays in the cache as the context for this selection.
+    if manual_context.is_none() {
+        if let Ok(mut cache) = SELECTION_CONTEXT_CACHE.lock() {
+            *cache = None;
+        }
+    } else if let Ok(mut cache) = SELECTION_CONTEXT_CACHE.lock() {
+        *cache = manual_context.clone();
     }
 
-    // Try the platform native API first, except when the user chose the clipboard as the context
-    // source and clipboard fallback can still return the selection. A reader such as GoldenDict
-    // publishes no UIA TextPattern: probing the accessibility tree on every selection only delays
-    // the toolbar before the clipboard copy that actually returns the text. Skip that probe when
-    // the fallback is available; keep it when the fallback is off, since native is then the only
-    // way to read the selection.
+    // The platform selection API is still used to read the selected text. What is removed is the
+    // automatic UIA context lookup: text around the selection now comes only from the manual slot.
     let automatic = guard.is_automatic();
-    let prefer_native = !(clipboard_source && FORCE_GET_SELECTION.load(Ordering::Relaxed));
-    if prefer_native {
-        if let Some(text) =
-            native_result(platform::get_selection(automatic).ok().flatten(), automatic)
-        {
-            guard.forget_selection();
-            // Read the old clipboard before an automatic copy replaces it with the selection, so a
-            // clipboard-context capture can still find the paragraph the user copied earlier.
-            let previous_text = if clipboard_allowed {
-                get_clipboard_text().await.ok()
-            } else {
-                None
-            };
-            if should_copy_selection(automatic, &text) {
-                let selected = text.clone();
-                match guard
-                    .update_clipboard(move |clipboard| Ok(clipboard.set_text(selected)?))
-                    .await
-                {
-                    Ok(false) => return Ok(Some(String::new())),
-                    Err(e) => warn!("Failed to copy selected text to clipboard: {e}"),
-                    Ok(true) => (),
-                }
+    if let Some(text) =
+        native_result(platform::get_selection(automatic).ok().flatten(), automatic)
+    {
+        guard.forget_selection();
+        if should_copy_selection(automatic, &text) {
+            let selected = text.clone();
+            match guard
+                .update_clipboard(move |clipboard| Ok(clipboard.set_text(selected)?))
+                .await
+            {
+                Ok(false) => return Ok(Some(String::new())),
+                Err(e) => warn!("Failed to copy selected text to clipboard: {e}"),
+                Ok(true) => (),
             }
+        }
 
-            // Capturing the surrounding text must not depend on how the selection was triggered.
-            // An ordinary keyboard read uses CopyGuard::ordinary(), so gating this on
-            // should_copy_selection would skip accessibility's paragraph and leave the popup without
-            // context.
-            if text.is_empty() {
-                return Ok(Some(text));
-            }
-            let app_id = platform::get_frontmost_app_id().unwrap_or_default();
-            let text =
-                with_context(text, previous_text, selection_at, clipboard_allowed, &app_id).await;
+        if text.is_empty() {
             return Ok(Some(text));
         }
+        return Ok(Some(text));
     }
 
     // if force get selection is disabled, skip clipboard fallback
@@ -155,20 +123,12 @@ pub(crate) async fn read_selection(
     // if native API fails, fall back to clipboard method
     warn!("Failed to get selection natively, fallback to clipboard method");
 
-    // the application identifier decides how long its copies have to be waited for and which
-    // surrounding-text channels are worth trying; the lookup costs well under a millisecond
+    // the application identifier decides how long its copies have to be waited for
     let app_id = platform::get_frontmost_app_id().unwrap_or_default();
-    let previous_text = get_clipboard_text()
-        .await
-        .ok()
-        .filter(|text| !text.is_empty());
     let Some(text) = get_selection_fallback(app, mouse, &app_id, guard, start).await? else {
         return Ok(None);
     };
-    let text = confirmed_fallback(text, || guard.can_read());
-    Ok(Some(
-        with_context(text, previous_text, selection_at, clipboard_allowed, &app_id).await,
-    ))
+    Ok(Some(confirmed_fallback(text, || guard.can_read())))
 }
 
 fn confirmed_fallback(text: String, source_allowed: impl FnOnce() -> bool) -> String {
@@ -179,272 +139,14 @@ fn confirmed_fallback(text: String, source_allowed: impl FnOnce() -> bool) -> St
     }
 }
 
-/// Start capturing the context of the current selection and wait a short budget for it.
+/// Get the context used by the current selection.
 ///
-/// The capture runs on its own thread: the surrounding text is read through the accessibility
-/// tree, and a single call there can block for hundreds of milliseconds or longer. The toolbar must
-/// not wait for that, so the selected text is returned as soon as the budget passes; the popup
-/// reads the result through `get_selection_context`, which waits for the capture to finish. The
-/// source application still owns focus when the thread starts, which the window title and the
-/// focused element both depend on.
+/// Context is now manual only. The toolbar action stores text in the manual slot; the next
+/// selection consumes it and places it in the cache, where the popup and AI requests read it.
 ///
-/// @param text - selected text that was just obtained
-/// @param previous_text - text the clipboard held before the selection copy, if any
-/// @param selection_at - moment the user made the selection
-/// @param clipboard_allowed - whether the clipboard channel is enabled by the settings
-/// @param app_id - identifier of the application the selection came from
-/// @returns the same text, unchanged
-async fn with_context(
-    text: String,
-    previous_text: Option<String>,
-    selection_at: Instant,
-    clipboard_allowed: bool,
-    app_id: &str,
-) -> String {
-    let generation =
-        start_context_capture(&text, previous_text, selection_at, clipboard_allowed, app_id);
-    wait_for_context(generation, inline_budget(app_id)).await;
-    text
-}
-
-/// How long this selection may wait for its context before the toolbar opens without it.
-///
-/// The wait only helps an application whose capture finishes almost immediately. A Qt4 reader needs
-/// hundreds of milliseconds for the same capture, so waiting for it on every selection would add
-/// the whole budget to every toolbar for a result that never arrives in time. Once a capture has
-/// overrun the budget for an application, its next selection does not wait at all: the popup still
-/// reads the finished capture through `get_selection_context`.
-///
-/// @param app_id - identifier of the application the selection came from
-/// @returns the longest time to wait for the capture
-fn inline_budget(app_id: &str) -> Duration {
-    if selection_profile::capture_is_slow(app_id) {
-        Duration::ZERO
-    } else {
-        CONTEXT_INLINE_BUDGET
-    }
-}
-
-/// Start the background capture of the surrounding context.
-///
-/// Older captures are superseded: their result is dropped instead of overwriting the cache, and the
-/// generation advances so the popup only waits for the newest one.
-///
-/// @param selection - selected text, used by the fallbacks that locate it in the application
-/// @param previous_text - text the clipboard held before the selection copy, if any
-/// @param selection_at - moment the user made the selection
-/// @param clipboard_allowed - whether the clipboard channel is enabled by the settings
-/// @param app_id - identifier of the application, used to remember how slow its capture is
-/// @returns generation of the started capture
-fn start_context_capture(
-    selection: &str,
-    previous_text: Option<String>,
-    selection_at: Instant,
-    clipboard_allowed: bool,
-    app_id: &str,
-) -> u64 {
-    let generation = CONTEXT_GENERATION
-        .fetch_add(1, Ordering::AcqRel)
-        .wrapping_add(1);
-    if let Ok(mut cache) = SELECTION_CONTEXT_CACHE.lock() {
-        *cache = None;
-    }
-
-    // context capture disabled: the cache stays empty and no thread is started
-    if CONTEXT_LIMIT.load(Ordering::Relaxed) == 0 {
-        CONTEXT_FINISHED.fetch_max(generation, Ordering::AcqRel);
-        return generation;
-    }
-
-    let selection = selection.to_string();
-    let app_id = app_id.to_string();
-    std::thread::spawn(move || {
-        // records the finish even when the capture panics, so the popup stops waiting
-        let _finished = ContextCompletion(generation);
-        let started_at = Instant::now();
-        let context = capture_context(&selection, previous_text, selection_at, clipboard_allowed);
-        // remember whether this application can answer inside the inline budget, so its next
-        // selection does not wait for a capture that is known to overrun it
-        selection_profile::record_capture_speed(
-            &app_id,
-            started_at.elapsed() > CONTEXT_INLINE_BUDGET,
-        );
-        // a newer selection, or turning the channel off, has already cleared the cache; its owner
-        // writes the entry now
-        if CONTEXT_GENERATION.load(Ordering::Acquire) == generation
-            && CONTEXT_LIMIT.load(Ordering::Relaxed) > 0
-        {
-            if let Ok(mut cache) = SELECTION_CONTEXT_CACHE.lock() {
-                *cache = Some(context);
-            }
-        }
-    });
-
-    generation
-}
-
-/// Mark a capture as finished, including when it panics.
-struct ContextCompletion(u64);
-
-impl Drop for ContextCompletion {
-    fn drop(&mut self) {
-        CONTEXT_FINISHED.fetch_max(self.0, Ordering::AcqRel);
-    }
-}
-
-/// Wait for a capture to finish, up to the given budget.
-///
-/// @param generation - capture generation to wait for
-/// @param budget - longest time to wait
-async fn wait_for_context(generation: u64, budget: Duration) {
-    let deadline = Instant::now() + budget;
-    while CONTEXT_FINISHED.load(Ordering::Acquire) < generation {
-        if Instant::now() >= deadline {
-            return;
-        }
-        tokio::time::sleep(CONTEXT_WAIT_INTERVAL).await;
-    }
-}
-
-/// Capture the surrounding context of the focused selection while the source application still
-/// owns focus, and return it for the popup that is about to open.
-///
-/// Only the selected source is read: accessibility (UIA on Windows, AX on macOS) or the clipboard.
-/// The two channels are never mixed and no capability detection is performed - an application that
-/// cannot answer the selected channel simply yields no context.
-///
-/// The capture is best-effort: failures only leave the context empty and never block the selection.
-///
-/// @param selection - selected text, used by the fallbacks that locate it in the application
-/// @param previous_text - text the clipboard held before the selection copy, if any
-/// @param selection_at - moment the user made the selection
-/// @param clipboard_allowed - whether clipboard context is enabled and selected in the settings
-/// @returns captured context, with empty fields when nothing could be read
-fn capture_context(
-    selection: &str,
-    previous_text: Option<String>,
-    selection_at: Instant,
-    clipboard_allowed: bool,
-) -> SelectionContext {
-    let limit = CONTEXT_LIMIT.load(Ordering::Relaxed);
-    if limit == 0 {
-        return SelectionContext::default();
-    }
-
-    if CONTEXT_SOURCE.load(Ordering::Relaxed) == CONTEXT_SOURCE_CLIPBOARD {
-        return capture_clipboard_context(selection, previous_text, selection_at, limit, clipboard_allowed);
-    }
-
-    // Accessibility is the other source. It is used as-is, with no attempt to detect whether the
-    // source application supports it.
-    let context = match platform::get_selection_context(limit, selection) {
-        Ok(context) => context,
-        Err(error) => {
-            debug!("Failed to capture selection context: {}", error);
-            return SelectionContext::default();
-        }
-    };
-
-    debug!("Captured selection context from {:?}", context.app_id);
-    context
-}
-
-/// Capture surrounding text from a copy the user made shortly before the selection.
-///
-/// A fresh copy that contains the selection is the exact text the user had on the clipboard, so a
-/// usable copy is the only source of surrounding text here. When no usable copy exists the
-/// paragraph stays empty.
-///
-/// @param selection - selected text, used to locate it inside the copy
-/// @param previous_text - text the clipboard held before the selection copy, if any
-/// @param selection_at - moment the user made the selection
-/// @param limit - maximum characters kept from the copied text
-/// @param clipboard_allowed - whether the clipboard channel is enabled by the settings
-/// @returns captured context, with empty fields when nothing could be read
-fn capture_clipboard_context(
-    selection: &str,
-    previous_text: Option<String>,
-    selection_at: Instant,
-    limit: usize,
-    clipboard_allowed: bool,
-) -> SelectionContext {
-    let mut context = SelectionContext {
-        app_id: platform::get_frontmost_app_id().unwrap_or_default(),
-        ..SelectionContext::default()
-    };
-
-    if !clipboard_allowed {
-        return context;
-    }
-
-    let max_age = Duration::from_secs(CONTEXT_CLIPBOARD_MAX_AGE_SECS.load(Ordering::Relaxed));
-    match clipboard_watch::fresh_change(selection_at, max_age) {
-        // the recorded moment belongs to the text it copied; anything written afterwards leaves
-        // content on the clipboard that the moment does not describe
-        Some(change) if !clipboard_watch::holds_copy(change) => debug!(
-            "Clipboard changed after copy #{}, not used as context",
-            change.sequence
-        ),
-        Some(change) => {
-            // prefer the text this selection already read back as a backup; reading again is
-            // only needed when the selection came from the native path
-            let copied = previous_text
-                .or_else(|| get_clipboard_text_sync().ok())
-                .filter(|copied| !copied.trim().is_empty());
-
-            if let Some(copied) = copied {
-                if let Some(paragraph) = clipboard_context::paragraph_in(&copied, selection, limit) {
-                    debug!("Context recovered from clipboard change #{}", change.sequence);
-                    context.paragraph = paragraph;
-                } else {
-                    debug!(
-                        "Clipboard copy #{} cannot locate the selection, not used as context",
-                        change.sequence
-                    );
-                }
-            } else {
-                debug!(
-                    "Clipboard copy #{} carries no text, not used as context",
-                    change.sequence
-                );
-            }
-        }
-        None => debug!(
-            "No clipboard copy within {}s, not used as context",
-            max_age.as_secs()
-        ),
-    }
-
-    context
-}
-
-#[cfg(test)]
-mod context_tests {
-    use super::*;
-
-    #[test]
-    fn a_usable_copy_is_found_even_when_the_selection_came_from_native_api() {
-        let copied = "A longer copied sentence that contains the selected words along with context";
-        let selection = "selected words";
-        let paragraph = clipboard_context::paragraph_in(copied, selection, 60);
-
-        assert!(
-            paragraph.as_deref().is_some_and(|text| text.contains(selection)),
-            "a copied sentence must still be usable as context from the native selection path"
-        );
-    }
-}
-
-/// Get the context captured together with the current selection.
-///
-/// The capture starts as soon as the selection is made and may still be running; this waits for it
-/// within a bounded time, so a slow accessibility provider cannot hold the request forever.
-///
-/// @returns captured context, or empty fields when nothing was captured
+/// @returns captured context, or empty fields when the selection had no manual context
 #[tauri::command]
-pub async fn get_selection_context() -> Result<SelectionContext, AppError> {
-    let generation = CONTEXT_GENERATION.load(Ordering::Acquire);
-    wait_for_context(generation, CONTEXT_READ_BUDGET).await;
+pub fn get_selection_context() -> Result<SelectionContext, AppError> {
     Ok(SELECTION_CONTEXT_CACHE
         .lock()
         .ok()
@@ -462,35 +164,49 @@ pub fn set_context_limit(limit: usize) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Select where surrounding text comes from.
+/// Save the selected text as the context for the next selection.
 ///
-/// Accessibility and clipboard are exclusive: choosing one stops reading the other, and no attempt
-/// is made to detect whether the source application supports the chosen source.
+/// Text is clipped to the configured surrounding-text limit. A new save replaces the old one.
+/// The context is consumed by the next selection and does not persist after that.
 ///
-/// @param source - "accessibility" (UIA/AX) or "clipboard"
+/// @param text - text to keep as manual context
 #[tauri::command]
-pub fn set_context_source(source: String) -> Result<(), AppError> {
-    let source = if source == "clipboard" {
-        CONTEXT_SOURCE_CLIPBOARD
+pub fn set_manual_context(text: String) -> Result<(), AppError> {
+    let limit = CONTEXT_LIMIT.load(Ordering::Relaxed);
+    let clipped = if limit == 0 || text.chars().count() <= limit {
+        text.trim().to_owned()
     } else {
-        CONTEXT_SOURCE_ACCESSIBILITY
+        let clipped: String = text.trim().chars().take(limit).collect();
+        format!("{clipped}…")
     };
-    CONTEXT_SOURCE.store(source, Ordering::Relaxed);
-    // switch away from the clipboard channel must not leave an observed copy behind
-    if source != CONTEXT_SOURCE_CLIPBOARD {
-        clipboard_watch::clear();
+    if let Ok(mut slot) = MANUAL_CONTEXT.lock() {
+        *slot = (!clipped.is_empty()).then_some(clipped);
     }
     Ok(())
 }
 
-/// Set how long a clipboard copy stays usable as surrounding text.
+/// Read whether a manual context is waiting for the next selection.
 ///
-/// @param seconds - validity window in seconds, clamped to the supported range
+/// @returns the saved context text, or an empty string when none is saved
 #[tauri::command]
-pub fn set_context_clipboard_max_age(seconds: u64) -> Result<(), AppError> {
-    let seconds = seconds.clamp(CONTEXT_CLIPBOARD_AGE_MIN, CONTEXT_CLIPBOARD_AGE_MAX);
-    CONTEXT_CLIPBOARD_MAX_AGE_SECS.store(seconds, Ordering::Relaxed);
-    Ok(())
+pub fn get_manual_context() -> Result<String, AppError> {
+    Ok(MANUAL_CONTEXT
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+        .unwrap_or_default())
+}
+
+/// Take the manual context, leaving the slot empty for later selections.
+fn take_manual_context() -> Option<SelectionContext> {
+    let text = MANUAL_CONTEXT
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())?;
+    Some(SelectionContext {
+        paragraph: Some(text),
+        ..SelectionContext::default()
+    })
 }
 
 /// Get selected text through clipboard.
@@ -534,7 +250,7 @@ async fn get_selection_fallback(
     // ordinary read tries both combinations. The one that worked last time goes first: starting
     // with the combination the application ignores costs a full timeout on every selection.
     let insert = preferred_copy_insert();
-    let selected_text = read_clipboard_selection(guard, start, max_wait_ms, settle, || {
+    let selected_text = read_clipboard_selection(guard, start, max_wait_ms, settle, false, || {
         let _ = app.run_on_main_thread(move || {
             let _ = send_copy_keys_with(insert, Some(false), Some(!mouse));
         });
@@ -550,6 +266,7 @@ async fn get_selection_fallback(
             ReadStart::now(),
             SECOND_ATTEMPT_WAIT.as_millis() as u64,
             settle,
+            false,
             || {
                 let _ = app.run_on_main_thread(move || {
                     let _ = send_copy_keys_with(other, Some(false), Some(!mouse));

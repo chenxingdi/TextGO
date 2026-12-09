@@ -1,5 +1,4 @@
 import {
-  CONTEXT_CLIPBOARD_AGE,
   CONTEXT_TEXT_LIMIT,
   DEFAULT_POPUP_WINDOW_SIZE,
   POPUP_CORNER_RADIUS,
@@ -375,7 +374,7 @@ export const smartContext = persisted<boolean>('smartContext', false, {
   }
 });
 
-// maximum characters captured from the text around the selection (UIA source only)
+// maximum characters kept from text saved as manual context
 export const smartContextLimit = persisted<number>('smartContextLimit', CONTEXT_TEXT_LIMIT.default, {
   onload: (limit) => {
     // records stored with the previous range must not leave the slider showing an out of range value
@@ -391,28 +390,8 @@ export const smartContextLimit = persisted<number>('smartContextLimit', CONTEXT_
   }
 });
 
-// source of the surrounding text; accessibility and clipboard are exclusive
-export const contextSource = persisted<'accessibility' | 'clipboard'>('contextSource', 'clipboard', {
-  onchange: (source) => {
-    invoke('set_context_source', { source });
-  }
-});
-
 // whether the captured context is shown above the AI response in the popup
 export const smartContextDisplay = persisted<boolean>('smartContextDisplay', true);
-
-// how long a clipboard copy stays usable as surrounding text
-export const contextClipboardMaxAge = persisted<number>('contextClipboardMaxAge', CONTEXT_CLIPBOARD_AGE.default, {
-  onload: (seconds) => {
-    const normalized = Math.min(CONTEXT_CLIPBOARD_AGE.max, Math.max(CONTEXT_CLIPBOARD_AGE.min, Math.trunc(seconds)));
-    if (normalized !== seconds) {
-      queueMicrotask(() => (contextClipboardMaxAge.current = normalized));
-    }
-  },
-  onchange: (seconds) => {
-    invoke('set_context_clipboard_max_age', { seconds });
-  }
-});
 
 // shortcut trigger records
 export const entries = persisted<Entry[]>('entries', []);

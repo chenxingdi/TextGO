@@ -1,6 +1,7 @@
 import { PROMPT_MARK, SCRIPT_MARK, SEARCHER_MARK } from '$lib/constants';
 import { appName } from '$lib/context';
 import { isMouseShortcut } from '$lib/helpers';
+import { ModelContextProtocol } from '$lib/icons';
 import { guessNaturalLanguage, NATURAL_CASES } from '$lib/matcher';
 import { m } from '$lib/paraglide/messages';
 import {
@@ -121,8 +122,6 @@ export const DEFAULT_ACTIONS: Processor[] = [
     icon: CopyIcon,
     process: (text: string) => {
       if (text) {
-        // the backend records this write as a user copy, so a selection made shortly afterwards
-        // can use the copied text as surrounding context
         invoke('copy_text', { text });
       }
       return '';
@@ -147,6 +146,19 @@ export const DEFAULT_ACTIONS: Processor[] = [
     icon: SelectionBackgroundIcon,
     process: () => {
       invoke('send_paste_keys', { suspendShortcuts: true });
+      return '';
+    },
+    builtIn: true,
+    noResult: true
+  },
+  {
+    value: 'set_context',
+    label: m.set_context(),
+    icon: ModelContextProtocol,
+    process: (text: string) => {
+      if (text) {
+        invoke('set_manual_context', { text });
+      }
       return '';
     },
     builtIn: true,

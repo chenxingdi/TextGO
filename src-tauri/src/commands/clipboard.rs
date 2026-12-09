@@ -930,17 +930,21 @@ pub(super) async fn read_clipboard_selection(
     start: ReadStart,
     timeout_ms: u64,
     settle: Duration,
+    backup_board: bool,
     send: impl FnOnce(),
 ) -> Result<String, AppError> {
     clipboard_transaction(async move {
         let (snapshot, baseline, old_text) = run(|| {
+            if !backup_board {
+                return Ok((None, ReadStart::sample(), None));
+            }
             let clipboard = CLIPBOARD.lock()?;
             let clipboard = clipboard.as_ref()?;
             let (snapshot, baseline, old_text) = backup(clipboard)?;
             if baseline.revision.is_none() {
                 clipboard.clear()?;
             }
-            Ok((snapshot, baseline, old_text))
+            Ok((Some(snapshot), baseline, old_text))
         })?;
         let manual = start.manual_copies_since(baseline.revision, baseline.manual);
         send();
@@ -984,6 +988,9 @@ pub(super) async fn read_clipboard_selection(
                 written,
                 &text,
                 || {
+                    let Some(snapshot) = snapshot else {
+                        return Ok(None);
+                    };
                     // Putting the backup back is our own write; the monitor must not date it as a
                     // user copy. If it actually restored, follow the advanced sequence so a copy
                     // made just before this selection stays valid as surrounding text.

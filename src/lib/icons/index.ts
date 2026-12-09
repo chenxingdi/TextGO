@@ -9,6 +9,7 @@ export { default as JavaScript } from './JavaScript.svelte';
 export { default as Keyboard } from './Keyboard.svelte';
 export { default as KeyboardMouse } from './KeyboardMouse.svelte';
 export { default as LMStudio } from './LMStudio.svelte';
+export { default as ModelContextProtocol } from './ModelContextProtocol.svelte';
 export { default as Moon } from './Moon.svelte';
 export { default as NoData } from './NoData.svelte';
 export { default as NodeJS } from './NodeJS.svelte';

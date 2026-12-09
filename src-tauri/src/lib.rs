@@ -1,4 +1,3 @@
-mod clipboard_context;
 mod clipboard_watch;
 mod commands;
 #[cfg(target_os = "windows")]
@@ -16,7 +15,7 @@ use fern::colors::ColoredLevelConfig;
 use handlers::handle_keyboard_event;
 use log::LevelFilter;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent, WebviewWindow, WindowEvent};
 use tauri_plugin_deep_link::DeepLinkExt;
@@ -71,6 +70,9 @@ pub static CLIPBOARD: LazyLock<Mutex<Result<ClipboardContext, String>>> =
 pub static SELECTION_CONTEXT_CACHE: LazyLock<Mutex<Option<platform::SelectionContext>>> =
     LazyLock::new(|| Mutex::new(None));
 
+// manual context saved from the toolbar; consumed by the next selection
+pub static MANUAL_CONTEXT: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+
 // global force get selection state (clipboard fallback)
 pub static FORCE_GET_SELECTION: AtomicBool = AtomicBool::new(true);
 
@@ -86,34 +88,6 @@ const OCR_WARM_UP_DELAY_SECS: u64 = 5;
 
 // maximum characters captured from around the selection; zero disables capture
 pub static CONTEXT_LIMIT: AtomicUsize = AtomicUsize::new(0);
-
-// source of the surrounding text: 0 = platform accessibility (UIA/AX), 1 = clipboard copy
-pub static CONTEXT_SOURCE: AtomicU8 = AtomicU8::new(0);
-
-// identifier used for the platform accessibility context source
-pub const CONTEXT_SOURCE_ACCESSIBILITY: u8 = 0;
-
-// identifier used for the clipboard context source
-pub const CONTEXT_SOURCE_CLIPBOARD: u8 = 1;
-
-// generation of the selection context capture that is current; newer selections supersede older
-// captures, whose results are dropped
-pub static CONTEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-// generation of the selection context capture that finished last
-pub static CONTEXT_FINISHED: AtomicU64 = AtomicU64::new(0);
-
-// how long a clipboard copy stays usable as surrounding text, in seconds
-pub static CONTEXT_CLIPBOARD_MAX_AGE_SECS: AtomicU64 = AtomicU64::new(30);
-
-// shortest selectable validity window for a clipboard copy
-pub const CONTEXT_CLIPBOARD_AGE_MIN: u64 = 10;
-
-// default validity window for a clipboard copy
-pub const CONTEXT_CLIPBOARD_AGE_DEFAULT: u64 = 30;
-
-// longest selectable validity window for a clipboard copy
-pub const CONTEXT_CLIPBOARD_AGE_MAX: u64 = 60;
 
 // global copy key setting (true = Ctrl+C, false = Ctrl+Insert)
 pub static USE_CTRL_C: AtomicBool = AtomicBool::new(false);
@@ -337,8 +311,8 @@ pub fn run() {
             get_selection,
             get_selection_context,
             set_context_limit,
-            set_context_source,
-            set_context_clipboard_max_age,
+            set_manual_context,
+            get_manual_context,
             get_clipboard_text,
             copy_text,
             set_clipboard_text,
@@ -410,30 +384,6 @@ fn setup_app(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
             0
         };
         CONTEXT_LIMIT.store(limit, Ordering::Relaxed);
-
-        let source = store
-            .get("contextSource")
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .unwrap_or_else(|| "clipboard".to_owned());
-        CONTEXT_SOURCE.store(
-            if source == "clipboard" {
-                CONTEXT_SOURCE_CLIPBOARD
-            } else {
-                CONTEXT_SOURCE_ACCESSIBILITY
-            },
-            Ordering::Relaxed,
-        );
-    }
-
-    // load the clipboard validity window before the monitor starts, including when the main window
-    // stays hidden in the tray and therefore never syncs it
-    if let Ok(store) = app.store(SETTINGS_STORE) {
-        let seconds = store
-            .get("contextClipboardMaxAge")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(CONTEXT_CLIPBOARD_AGE_DEFAULT)
-            .clamp(CONTEXT_CLIPBOARD_AGE_MIN, CONTEXT_CLIPBOARD_AGE_MAX);
-        CONTEXT_CLIPBOARD_MAX_AGE_SECS.store(seconds, Ordering::Relaxed);
     }
 
     // start the clipboard change monitor; it only reads the platform counter
