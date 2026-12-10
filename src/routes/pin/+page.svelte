@@ -24,8 +24,8 @@
   const FONT_HEIGHT_RATIO = 0.85;
   // smallest font size for recognized text in CSS pixels
   const MIN_FONT_SIZE = 6;
-  // widest horizontal stretch used to make recognized text span its line box
-  const MAX_TEXT_STRETCH = 1.15;
+  // widest extra spacing, as a share of the font size, added between glyphs to fill a wide box
+  const MAX_LETTER_SPACING_RATIO = 0.25;
   // lowest contrast ratio accepted between a sampled text color and its background
   const MIN_TEXT_CONTRAST = 3;
 
@@ -87,17 +87,20 @@
   const scaleY = $derived(naturalHeight ? viewHeight / naturalHeight : 1);
 
   /**
-   * Size a line's text to cover its recognized box.
+   * Size a line's text to cover its recognized box without distorting glyphs.
    *
-   * The font size follows the box height, then shrinks if the text would be wider than the box, so
-   * glyphs keep their shape instead of being squeezed. Only a slight stretch makes up the rest of the
-   * width, since engines pad their boxes differently and the original font is not known.
+   * The font size follows the box height, then shrinks if the text would be wider than the box.
+   * When the text is narrower than the box, letter spacing fills the gap. Only text that still
+   * overflows at the minimum font size is squeezed horizontally. Engines pad their boxes
+   * differently and the original font is not known, so stretching glyphs to fill a wide box would
+   * make lowercase and uppercase text look flatter than the captured text.
    *
    * @param node - line text element
    * @param box - box size in CSS pixels
    */
   function fitText(node: HTMLElement, box: { width: number; height: number }) {
     const update = ({ width, height }: { width: number; height: number }) => {
+      node.style.letterSpacing = '';
       node.style.transform = '';
       const size = Math.max(MIN_FONT_SIZE, height * FONT_HEIGHT_RATIO);
       node.style.fontSize = `${size}px`;
@@ -110,10 +113,17 @@
         node.style.fontSize = `${Math.max(MIN_FONT_SIZE, (size * width) / natural)}px`;
       }
       const fitted = node.scrollWidth;
-      // squeeze only what the minimum font size cannot, and stretch a little at most
-      const scale = Math.min(width / fitted, MAX_TEXT_STRETCH);
-      if (fitted > 0 && Math.abs(scale - 1) > 0.01) {
-        node.style.transform = `scaleX(${scale})`;
+      if (fitted > width) {
+        node.style.transform = `scaleX(${width / fitted})`;
+        return;
+      }
+      const gap = width - fitted;
+      const characters = node.textContent?.length ?? 0;
+      // trailing letter spacing counts in scrollWidth, so add one gap per character
+      const spacing = characters > 0 ? gap / characters : 0;
+      const limit = size * MAX_LETTER_SPACING_RATIO;
+      if (spacing > 0.1) {
+        node.style.letterSpacing = `${Math.min(spacing, limit)}px`;
       }
     };
     update(box);
