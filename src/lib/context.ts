@@ -12,7 +12,11 @@ export function appName(appId?: string): string {
     return '';
   }
   // executable paths end with the file name; bundle identifiers end with the application name
-  const name = value.replace(/\.exe$/i, '').split(/[\\/]/).at(-1) ?? '';
+  const name =
+    value
+      .replace(/\.exe$/i, '')
+      .split(/[\\/]/)
+      .at(-1) ?? '';
   return name.includes('.') ? (name.split('.').at(-1) ?? name) : name;
 }
 

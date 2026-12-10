@@ -517,12 +517,7 @@ ${m.prompt_variables_tip()}
           class="target-language min-w-0 grow select-sm"
         />
       </div>
-      <CodeMirror
-        title={m.prompt()}
-        language={markdown()}
-        placeholder={promptPlaceholder}
-        bind:document={promptText}
-      />
+      <CodeMirror title={m.prompt()} language={markdown()} placeholder={promptPlaceholder} bind:document={promptText} />
       <div class="collapse-arrow collapse overflow-hidden border">
         <input type="checkbox" class="peer" />
         <div class="collapse-title border-b-transparent transition-all duration-200 peer-checked:border-b">
@@ -532,11 +527,7 @@ ${m.prompt_variables_tip()}
         <div class="collapse-content flex flex-col gap-1.5">
           <!-- system prompt -->
           <Label>{m.system_prompt()}</Label>
-          <CodeMirror
-            title={m.system_prompt()}
-            language={markdown()}
-            bind:document={systemPrompt}
-          />
+          <CodeMirror title={m.system_prompt()} language={markdown()} bind:document={systemPrompt} />
           <!-- max tokens -->
           <Label tip={m.max_tokens_tip()}>{m.max_tokens()}</Label>
           <input class="input w-full input-sm" placeholder="0" {...schema.maxTokens} bind:value={maxTokens} />

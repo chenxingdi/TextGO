@@ -180,7 +180,7 @@
   "context_paragraph_limit": "Surrounding Text Limit",
   "context_paragraph_limit_tip": "Maximum number of characters kept from text saved as manual context.",
   "context_display": "Show Context Banner",
-  "context_display_tip": "Shows the 'Context available' banner above the AI response when the action uses {{context}}. Turn this off to hide the banner entirely.",
+  "context_display_tip": "Shows the 'Context available' banner above the AI response when the action uses the context variable. Turn this off to hide the banner entirely.",
   "translation_mode": "Translation Mode",
   "translation_default_prompt": "Translate the following content into {targetLanguage}, preserving the original meaning and formatting with natural, fluent expression. Output only the translation without explanation:\n\n{selection}",
   "auto_detect": "Auto-detect",
