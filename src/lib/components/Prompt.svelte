@@ -77,8 +77,6 @@ ${m.prompt_variables_tip()}
   let promptIcon: string = $state(DEFAULT_ICON);
   let promptText: string = $state('');
   let systemPrompt: string = $state('');
-  let contextEnabled: boolean = $state(false);
-  let contextAppend: boolean = $state(false);
   let modelProvider: string = $state(DEFAULT_PROVIDER);
   let modelName: string = $state('');
   let providerSelected = false;
@@ -89,9 +87,8 @@ ${m.prompt_variables_tip()}
   let topP: number | undefined = $state(DEFAULT_TOP_P);
   let customParamsJson = $state('{}');
   let customParamsEditor: CodeMirror;
-  // the context variables only exist for actions that enabled context for the session
   let promptPlaceholder = $derived(
-    `${PROMPT_PLACEHOLDER}${contextEnabled ? CONTEXT_PLACEHOLDER : ''}${translationMode ? TRANSLATION_PLACEHOLDER : ''}`
+    `${PROMPT_PLACEHOLDER}${CONTEXT_PLACEHOLDER}${translationMode ? TRANSLATION_PLACEHOLDER : ''}`
   );
 
   // fetched model list state
@@ -208,8 +205,6 @@ ${m.prompt_variables_tip()}
     promptIcon = prompt.icon || DEFAULT_ICON;
     promptText = prompt.prompt;
     systemPrompt = prompt.systemPrompt || '';
-    contextEnabled = Boolean(prompt.context);
-    contextAppend = Boolean(prompt.appendContext);
     modelProvider = prompt.provider;
     modelName = prompt.model;
     translationMode = Boolean(prompt.targetLanguage);
@@ -391,8 +386,6 @@ ${m.prompt_variables_tip()}
       prompt.icon = promptIcon;
       prompt.prompt = promptText;
       prompt.systemPrompt = systemPrompt;
-      prompt.context = contextEnabled;
-      prompt.appendContext = contextAppend;
       prompt.provider = modelProvider;
       prompt.model = modelName;
       prompt.targetLanguage = translationMode ? targetLanguage || undefined : undefined;
@@ -408,8 +401,6 @@ ${m.prompt_variables_tip()}
         icon: promptIcon,
         prompt: promptText,
         systemPrompt: systemPrompt,
-        context: contextEnabled,
-        appendContext: contextAppend,
         provider: modelProvider,
         model: modelName,
         targetLanguage: translationMode ? targetLanguage || undefined : undefined,
@@ -423,8 +414,6 @@ ${m.prompt_variables_tip()}
       promptIcon = DEFAULT_ICON;
       promptText = '';
       systemPrompt = '';
-      contextEnabled = false;
-      contextAppend = false;
       modelProvider = getDefaultProvider();
       modelName = '';
       providerSelected = false;
@@ -440,21 +429,6 @@ ${m.prompt_variables_tip()}
     loading.end();
   }
 </script>
-
-{#snippet contextToggle()}
-  <label class="label min-h-0 cursor-pointer p-0" title={m.context_enable()}>
-    <input type="checkbox" class="checkbox checkbox-xs" bind:checked={contextEnabled} />
-  </label>
-{/snippet}
-
-{#snippet appendToggle()}
-  <label
-    class="label min-h-0 cursor-pointer p-0 {contextEnabled ? '' : 'cursor-not-allowed opacity-40'}"
-    title={m.context_auto_inject_tip()}
-  >
-    <input type="checkbox" class="checkbox checkbox-xs" disabled={!contextEnabled} bind:checked={contextAppend} />
-  </label>
-{/snippet}
 
 <Modal title="{promptId ? m.update() : m.add()}{m.prompt_template()}" onclose={handleModalClose} bind:this={modal}>
   <form
@@ -548,7 +522,6 @@ ${m.prompt_variables_tip()}
         language={markdown()}
         placeholder={promptPlaceholder}
         bind:document={promptText}
-        panelAction={contextToggle}
       />
       <div class="collapse-arrow collapse overflow-hidden border">
         <input type="checkbox" class="peer" />
@@ -563,7 +536,6 @@ ${m.prompt_variables_tip()}
             title={m.system_prompt()}
             language={markdown()}
             bind:document={systemPrompt}
-            panelAction={appendToggle}
           />
           <!-- max tokens -->
           <Label tip={m.max_tokens_tip()}>{m.max_tokens()}</Label>

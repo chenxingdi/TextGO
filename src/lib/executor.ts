@@ -409,7 +409,7 @@ const promptExecutor: Executor = async (rule, entry, placement, { isCurrent }) =
   }
 
   console.debug(`Generating prompt: ${promptId}`);
-  if (smartContext.current && prompt.context) {
+  if (smartContext.current) {
     entry.context = await captureContext();
   } else {
     entry.context = undefined;
@@ -417,6 +417,7 @@ const promptExecutor: Executor = async (rule, entry, placement, { isCurrent }) =
   if (!isCurrent()) {
     return true;
   }
+  entry.contextVariable = /\{\{context\}\}/.test(prompt.prompt) || /\{\{context\}\}/.test(prompt.systemPrompt || '');
   if (prompt.targetLanguage) {
     entry.translation = {
       prompt: prompt.prompt,
@@ -436,9 +437,6 @@ const promptExecutor: Executor = async (rule, entry, placement, { isCurrent }) =
   entry.actionLabel = promptId;
   entry.provider = prompt.provider;
   entry.model = prompt.model;
-  // the context block is added per conversation: enabling context makes the variables available,
-  // and the system prompt checkbox decides whether the block is appended as well
-  entry.injectContext = Boolean(prompt.context && prompt.appendContext);
   entry.maxTokens = prompt.maxTokens;
   entry.temperature = prompt.temperature;
   entry.topP = prompt.topP;
@@ -722,7 +720,7 @@ export function renderPrompt(template: string, entry: Entry, sourceLanguage = ''
  */
 function saveHistory(entry: Entry): void {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const { context: _context, ...record } = entry;
+  const { context: _context, contextVariable: _contextVariable, ...record } = entry;
   entries.current.unshift(record);
   // remove excess records
   if (entries.current.length > historySize.current) {

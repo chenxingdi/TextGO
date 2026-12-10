@@ -223,7 +223,7 @@
   import Button from '$lib/components/Button.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import Select from '$lib/components/Select.svelte';
-  import { composeContextBlock, contextParagraph as contextParagraphOf } from '$lib/context';
+  import { contextParagraph as contextParagraphOf } from '$lib/context';
   import { renderTranslationPrompt } from '$lib/executor';
   import { copyToClipboard } from '$lib/helpers';
   import { NATURAL_CASES } from '$lib/matcher';
@@ -361,7 +361,7 @@
   // only the surrounding text counts as context; the window title, page URL and application name
   // are deliberately not shown or injected
   let contextParagraph = $derived.by(() => contextParagraphOf(entry?.context));
-  let contextAvailable = $derived(contextParagraph.length > 0);
+  let contextAvailable = $derived(Boolean(entry?.contextVariable) && contextParagraph.length > 0);
 
   /**
    * Apply persisted popup window size to native window.
@@ -511,14 +511,9 @@
       // build messages array
       const messages: ChatMessage[] = [];
 
-      // add system prompt; the context block is added here instead of during rendering so history
-      // records never carry window titles or surrounding text, and only AI actions that opted in
-      // receive it
-      const systemPrompt = [entry.systemPrompt?.trim(), entry.injectContext ? composeContextBlock(entry.context) : '']
-        .filter(Boolean)
-        .join('\n\n');
-      if (systemPrompt) {
-        messages.push({ role: 'system', content: systemPrompt });
+      // add system prompt already rendered with the context variables from the action template
+      if (entry.systemPrompt?.trim()) {
+        messages.push({ role: 'system', content: entry.systemPrompt.trim() });
       }
 
       messages.push(
