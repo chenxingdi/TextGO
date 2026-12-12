@@ -250,7 +250,7 @@ async fn get_selection_fallback(
     // ordinary read tries both combinations. The one that worked last time goes first: starting
     // with the combination the application ignores costs a full timeout on every selection.
     let insert = preferred_copy_insert();
-    let selected_text = read_clipboard_selection(guard, start, max_wait_ms, settle, false, || {
+    let selected_text = read_clipboard_selection(guard, start, max_wait_ms, settle, || {
         let _ = app.run_on_main_thread(move || {
             let _ = send_copy_keys_with(insert, Some(false), Some(!mouse));
         });
@@ -266,7 +266,6 @@ async fn get_selection_fallback(
             ReadStart::now(),
             SECOND_ATTEMPT_WAIT.as_millis() as u64,
             settle,
-            false,
             || {
                 let _ = app.run_on_main_thread(move || {
                     let _ = send_copy_keys_with(other, Some(false), Some(!mouse));
