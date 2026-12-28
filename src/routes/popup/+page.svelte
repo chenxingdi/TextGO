@@ -255,6 +255,7 @@
   import SpeakerSlashIcon from 'phosphor-svelte/lib/SpeakerSlashIcon';
   import StopCircleIcon from 'phosphor-svelte/lib/StopCircleIcon';
   import TextIndentIcon from 'phosphor-svelte/lib/TextIndentIcon';
+  import WarningIcon from 'phosphor-svelte/lib/WarningIcon';
   import XIcon from 'phosphor-svelte/lib/XIcon';
   import { onMount, tick } from 'svelte';
   import { fade, fly } from 'svelte/transition';
@@ -294,6 +295,9 @@
   let gutterBackgroundStyle = $derived(`color-mix(in oklab, var(--color-base-200) ${popupOpacityValue}%, transparent)`);
   let contentBackgroundStyle = $derived(
     `color-mix(in oklab, var(--color-base-100) ${popupOpacityValue}%, transparent)`
+  );
+  let failureBackgroundStyle = $derived(
+    `color-mix(in oklab, color-mix(in oklab, var(--color-error) 9%, var(--color-base-100)) ${popupOpacityValue}%, transparent)`
   );
 
   // shortcut trigger record
@@ -979,6 +983,23 @@
           />
         </div>
       </div>
+      <!-- why the action left no result, above the text it was meant for -->
+      {#if entry?.failure}
+        <div
+          class="failure flex shrink-0 items-start gap-2 px-3 pt-1.75 pb-2"
+          style:background-color={failureBackgroundStyle}
+          role="alert"
+          title={entry.failure.detail}
+        >
+          <WarningIcon class="mt-0.5 size-4 shrink-0 text-error" />
+          <div class="min-w-0 flex-1">
+            <div class="failure-title truncate text-[0.8125rem] leading-5 font-medium">{entry.failure.title}</div>
+            {#if entry.failure.reason}
+              <div class="truncate text-xs leading-4.25 opacity-70">{entry.failure.reason}</div>
+            {/if}
+          </div>
+        </div>
+      {/if}
       <!-- popup window body -->
       <div
         class="min-h-0 flex-1 overflow-auto bg-base-100"
@@ -1153,6 +1174,15 @@
    */
   .response-actions {
     will-change: opacity;
+  }
+
+  .failure {
+    border-bottom: 1px solid color-mix(in oklab, var(--color-error) 25%, transparent);
+  }
+
+  /* the error color alone is too light to read on a light background */
+  .failure-title {
+    color: color-mix(in oklab, var(--color-error) 65%, var(--color-base-content));
   }
 
   .assistant-reply:not(:hover) .response-actions:not(:has(:focus-visible), .speaking) {

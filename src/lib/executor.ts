@@ -3,7 +3,7 @@ import { isMouseShortcut } from '$lib/helpers';
 import { guessNaturalLanguage, NATURAL_CASES } from '$lib/matcher';
 import { m } from '$lib/paraglide/messages';
 import { denoPath, entries, historySize, nodePath, prompts, pythonPath, scripts, searchers } from '$lib/stores.svelte';
-import type { Entry, Processor, Rule, Script, TranslationPrompt, WindowPlacement } from '$lib/types';
+import type { ActionFailure, Entry, Processor, Rule, Script, TranslationPrompt, WindowPlacement } from '$lib/types';
 import { invoke } from '@tauri-apps/api/core';
 import { openPath, openUrl } from '@tauri-apps/plugin-opener';
 import { memoize } from 'es-toolkit/function';
@@ -41,8 +41,13 @@ type Executor = (
   rule: Rule,
   entry: Entry,
   placement: WindowPlacement | undefined,
-  request: { isCurrent: () => boolean; canApplyResult: () => boolean }
+  request: { isCurrent: () => boolean; canApplyResult: () => boolean; onFailure?: FailureHandler }
 ) => Promise<boolean | string>;
+
+/**
+ * Receives why an action left no result.
+ */
+type FailureHandler = (failure: ActionFailure) => void | Promise<void>;
 
 /**
  * Start a request shared across windows, invalidating earlier shortcut matching and prompt detection.
@@ -66,6 +71,8 @@ type Result = {
   text: string;
   // error message
   error?: boolean;
+  // error to show the user, when the message alone could mislead
+  detail?: string;
 };
 
 // regular expressions to match URLs and file paths
@@ -282,18 +289,28 @@ const defaultExecutor: Executor = async (rule) => {
 };
 
 /**
+ * Find the script an action runs.
+ *
+ * @param action - action ID
+ * @returns script, or undefined for another kind of action or a deleted script
+ */
+function findScript(action: string): Script | undefined {
+  if (!action.startsWith(SCRIPT_MARK)) {
+    return undefined;
+  }
+  const scriptId = action.substring(SCRIPT_MARK.length);
+  return scripts.current.find((s) => s.id === scriptId);
+}
+
+/**
  * Script executor - executes user-defined scripts.
  */
-const scriptExecutor: Executor = async (rule, entry, placement, { canApplyResult }) => {
-  if (!rule.action.startsWith(SCRIPT_MARK)) {
-    return false;
-  }
-
-  const scriptId = rule.action.substring(SCRIPT_MARK.length);
-  const script = scripts.current.find((s) => s.id === scriptId);
+const scriptExecutor: Executor = async (rule, entry, placement, { canApplyResult, onFailure }) => {
+  const script = findScript(rule.action);
   if (!script) {
     return false;
   }
+  const scriptId = script.id;
 
   // keyboard scripts are side-effectful and must not run while generating previews
   if (rule.preview && script.lang === 'javascript' && (await usesKeyboardApi(script.script))) {
@@ -330,6 +347,8 @@ const scriptExecutor: Executor = async (rule, entry, placement, { canApplyResult
       // copy result to clipboard
       await invoke('set_clipboard_text', { text: result.text });
     }
+  } else {
+    await onFailure?.({ kind: 'failed', detail: result.detail ?? result.text });
   }
   return true;
 };
@@ -475,13 +494,15 @@ const EXECUTORS: Executor[] = [defaultExecutor, scriptExecutor, promptExecutor, 
  * @param selection - selected text
  * @param placement - optional placement for popup window
  * @param isCurrent - validity check from the triggering action; defaults to a new request except for background previews
+ * @param onFailure - told why the action left no result, instead of rejecting or only logging it
  * @returns promise resolving to preview text, or an empty string when handled or superseded
  */
 export async function execute(
   rule: Rule,
   selection: string,
   placement?: WindowPlacement,
-  isCurrent: () => boolean = rule.preview ? () => true : createExecutionGuard()
+  isCurrent: () => boolean = rule.preview ? () => true : createExecutionGuard(),
+  onFailure?: FailureHandler
 ): Promise<string> {
   // Preserve ordinary in-flight actions. An automatic gesture explicitly supersedes
   // their output, including scripts that started before the switch was enabled.
@@ -503,14 +524,155 @@ export async function execute(
   };
 
   // execute executors in chain until one succeeds
-  for (const executor of EXECUTORS) {
-    if (!canApplyResult()) return '';
-    const result = await executor(rule, entry, placement, { isCurrent, canApplyResult });
-    if (result) {
-      return typeof result === 'string' ? result : '';
+  try {
+    for (const executor of EXECUTORS) {
+      if (!canApplyResult()) return '';
+      const result = await executor(rule, entry, placement, { isCurrent, canApplyResult, onFailure });
+      if (result) {
+        return typeof result === 'string' ? result : '';
+      }
+    }
+  } catch (error) {
+    if (!onFailure) throw error;
+    console.error(`Failed to execute ${rule.action}: ${error}`);
+    await onFailure({ kind: 'failed', detail: String(error) });
+    return '';
+  }
+  await onFailure?.({ kind: 'missing' });
+  return '';
+}
+
+/**
+ * Check whether an action only copies its result, leaving every application alone.
+ *
+ * Such an action can run while something else has the keyboard focus. Scripts for external runtimes
+ * may simulate input on their own, and JavaScript through the keyboard API.
+ *
+ * @param rule - action and output settings
+ * @returns promise resolving to whether the action does nothing but copy its result
+ */
+export async function onlyCopies(rule: Rule): Promise<boolean> {
+  if (rule.outputMode !== undefined || !rule.clipboard) {
+    return false;
+  }
+  const script = findScript(rule.action);
+  if (script) {
+    return script.lang === 'javascript' && !(await usesKeyboardApi(script.script));
+  }
+  return !!findBuiltinAction(rule.action);
+}
+
+/**
+ * Show why an action left no result in the popup, above the text it was meant for.
+ *
+ * Text recognized in a screenshot is gone with its pin, unlike text selected in an application.
+ *
+ * @param rule - action that left no result
+ * @param text - text the action was meant for
+ * @param failure - what went wrong
+ * @param placement - optional popup window placement
+ */
+export async function showFailure(
+  rule: Rule,
+  text: string,
+  failure: ActionFailure,
+  placement?: WindowPlacement
+): Promise<void> {
+  const action = describeAction(rule.action);
+  let title = m.action_not_run(action);
+  let detail: string;
+  if (failure.kind === 'failed') {
+    title = m.action_failed(action);
+    detail = readableError(failure.detail);
+  } else if (failure.kind === 'unfocused') {
+    detail = m.action_unfocused();
+  } else {
+    detail = m.action_missing({ type: action.type });
+  }
+  const entry: Entry = {
+    id: crypto.randomUUID(),
+    shortcut: rule.shortcut,
+    datetime: new Date().toISOString(),
+    clipboard: '',
+    selection: text,
+    result: text,
+    failure: { title, reason: summarizeError(detail), detail }
+  };
+  await showPopup(entry, placement);
+}
+
+/**
+ * Name an action and its kind the way the settings do.
+ *
+ * @param action - action ID
+ * @returns kind and name of the action
+ */
+function describeAction(action: string): { type: string; name: string } {
+  const types: [string, string][] = [
+    [SCRIPT_MARK, m.script()],
+    [PROMPT_MARK, m.prompt()],
+    [SEARCHER_MARK, m.search_action()]
+  ];
+  for (const [mark, type] of types) {
+    if (action.startsWith(mark)) {
+      return { type, name: action.substring(mark.length) };
     }
   }
-  return '';
+  return { type: m.action(), name: findBuiltinAction(action)?.label ?? action };
+}
+
+/**
+ * Get an error as plain text.
+ *
+ * Deno colors its errors, and Windows PowerShell wraps them in XML when its output is captured.
+ *
+ * @param error - error reported by a script runtime or the native side
+ * @returns text without terminal colors and markup
+ */
+function readableError(error: string): string {
+  let text = error;
+  if (text.includes('#< CLIXML')) {
+    const lines = [...text.matchAll(/<S S="Error">([^<]*)<\/S>/g)].map(([, line]) => line);
+    if (lines.length > 0) {
+      text = unescape(lines.join('')).replace(/_x([0-9A-F]{4})_/g, (_, code) =>
+        String.fromCharCode(parseInt(code, 16))
+      );
+    }
+  }
+  return (
+    text
+      // eslint-disable-next-line no-control-regex
+      .replace(/\x1b\[[0-9;]*m/g, '')
+      // the popup already says that the script failed
+      .replace(
+        /^(?:Error: )?(?:JavaScript|Python|Shell script|PowerShell script) execution failed(?: in WebView)?:\s*/gm,
+        ''
+      )
+      .trim()
+  );
+}
+
+/**
+ * Pick the line of an error that says what went wrong.
+ *
+ * JavaScript runtimes print it above the stack trace, Python below it, and PowerShell first, so
+ * a line that starts with the name of an error is preferred to any position.
+ *
+ * @param detail - whole error text
+ * @returns one line to show, or an empty string for an empty error
+ */
+function summarizeError(detail: string): string {
+  const lines = detail
+    .split(/\r\n?|\n/)
+    .map((line) => line.trim())
+    // stack frames and the notes Node.js ends its errors with
+    .filter((line) => line && !/^(?:at |Node\.js v\d|\(Use `node )/.test(line));
+  const line =
+    lines.findLast((line) => /^(?:error: |[\w.]*(?:Error|Exception)\b)/.test(line)) ??
+    // PowerShell quotes the code it stopped at in lines that start with a plus sign
+    lines.at(lines.some((line) => line.startsWith('+ ')) ? 0 : -1) ??
+    '';
+  return line.replace(/^(?:error: )?(?:Uncaught )?(?:\(in promise\) )?/, '');
 }
 
 /**
@@ -547,6 +709,7 @@ export async function renderTranslationPrompt(
  * @returns promise resolving to the result or an error result if loading or execution fails
  */
 async function executeScript(script: Script, entry: Entry): Promise<Result> {
+  let webViewError: unknown;
   try {
     // get script language and code
     const { lang: language, script: code } = script;
@@ -573,6 +736,7 @@ async function executeScript(script: Script, entry: Entry): Promise<Result> {
             throw new Error(`JavaScript execution failed in WebView: ${String(error)}`, { cause: error });
           }
           console.error(`Failed to execute JavaScript in WebView: ${error}`);
+          webViewError = error;
         }
       }
 
@@ -603,7 +767,15 @@ async function executeScript(script: Script, entry: Entry): Promise<Result> {
       throw new Error(`unsupported script language: ${language}`);
     }
   } catch (error) {
-    return { text: String(error), error: true };
+    let detail: string | undefined;
+    if (webViewError instanceof ReferenceError || webViewError instanceof SyntaxError) {
+      // the script may be written for the runtime tried next, so that one's error matters as well
+      detail = `${webViewError}\n\n${error}`;
+    } else if (webViewError !== undefined) {
+      // the script itself failed, even if the runtime tried next is only reported missing
+      detail = String(webViewError);
+    }
+    return { text: String(error), error: true, detail };
   }
 }
 

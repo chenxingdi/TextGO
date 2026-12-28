@@ -1,6 +1,6 @@
-import { createExecutionGuard, execute } from '$lib/executor';
+import { createExecutionGuard, execute, onlyCopies, showFailure } from '$lib/executor';
 import { ocrAutoRecognize, shortcuts, toolbarPositionOffsetX, toolbarPositionOffsetY } from '$lib/stores.svelte';
-import type { OcrEngine, OcrResult, Rule } from '$lib/types';
+import type { ActionFailure, OcrEngine, OcrResult, Rule } from '$lib/types';
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -202,7 +202,8 @@ export class Manager {
    *
    * The first matching rule runs on the text; without one, the text is copied. The pin only shows
    * progress and a short notice before it closes. If recognition fails, the docked toolbar shows
-   * why and offers to try again.
+   * why and offers to try again. Text that could not be used is never lost: the popup shows it
+   * with the reason the action failed, and the docked toolbar offers it when it was not copied.
    *
    * @param captureId - pinned capture
    */
@@ -213,6 +214,7 @@ export class Manager {
     }
     this.recognizingCapture = captureId;
     const isCurrent = () => this.capture?.captureId === captureId;
+    let recognizedText: OcrResult | undefined;
     try {
       await this.sendToPin({ captureId, recognizing: true });
       let result: OcrResult;
@@ -240,6 +242,7 @@ export class Manager {
         this.closePinLater(captureId);
         return;
       }
+      recognizedText = result;
 
       const s = shortcuts.current[capture.shortcut];
       const rulesList =
@@ -256,26 +259,53 @@ export class Manager {
       if (matched) {
         // output of earlier shortcuts must not land after this one's
         const guard = createExecutionGuard();
-        // close the pin and give focus back to the source application before output
-        const { closed, focusRestored } = await invoke<{ closed: boolean; focusRestored: boolean }>('close_pin', {
-          captureId,
-          restoreFocus: true
-        });
-        if (!closed || !guard()) {
-          return;
-        }
-        // scripts may type, which would reach whatever application is in front
-        if (!focusRestored && matched.action.startsWith(SCRIPT_MARK)) {
-          console.warn(`Skipped ${matched.action}: the source application could not be focused`);
-          return;
-        }
         // recognized text is not selected in any application, so a replacement is shown in a popup
         const rule: Rule = {
           ...matched,
           preview: false,
           outputMode: matched.outputMode === 'replace' ? 'popup' : matched.outputMode
         };
-        await execute(rule, text, undefined, guard);
+        // the pin can stay to say that the result was copied only if nothing else needs the focus
+        const keepsPin = await onlyCopies(rule);
+        if (!isCurrent()) {
+          return;
+        }
+        if (!keepsPin) {
+          // close the pin and give focus back to the source application before output
+          const { closed, focusRestored } = await invoke<{ closed: boolean; focusRestored: boolean }>('close_pin', {
+            captureId,
+            restoreFocus: true
+          });
+          if (!closed || !guard()) {
+            return;
+          }
+          // scripts may type, which would reach whatever application is in front
+          if (!focusRestored && rule.action.startsWith(SCRIPT_MARK)) {
+            console.warn(`Skipped ${rule.action}: the source application could not be focused`);
+            await showFailure(rule, text, { kind: 'unfocused' });
+            return;
+          }
+        }
+        let failure = null as ActionFailure | null;
+        await execute(rule, text, undefined, guard, (reason) => {
+          failure = reason;
+        });
+        if (keepsPin) {
+          // the pin was closed or replaced meanwhile, so nobody is waiting for the outcome
+          if (!isCurrent()) {
+            return;
+          }
+          if (!failure) {
+            // a newer gesture may have discarded the result, which then must not be called copied
+            await this.sendToPin({ captureId, ...result, ...(guard() ? { notice: 'copied' } : {}) });
+            this.closePinLater(captureId);
+            return;
+          }
+          await invoke('close_pin', { captureId, restoreFocus: true });
+        }
+        if (failure) {
+          await showFailure(rule, text, failure);
+        }
         return;
       }
 
@@ -286,6 +316,12 @@ export class Manager {
       }
     } catch (error) {
       console.error(`Failed to recognize screenshot: ${error}`);
+      if (recognizedText && isCurrent()) {
+        // the text was not copied, so the pin shows it and the toolbar offers to copy it again
+        this.captureStatus = { captureId, status: 'done', rules: [], selection: recognizedText.text };
+        await this.sendToPin({ captureId, ...recognizedText });
+        await this.showCaptureToolbar(captureId, false);
+      }
     } finally {
       if (this.recognizingCapture === captureId) {
         this.recognizingCapture = null;

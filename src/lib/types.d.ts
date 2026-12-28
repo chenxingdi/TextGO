@@ -144,6 +144,12 @@ export type TranslationPrompt = {
 };
 
 /**
+ * Why an action left no result: it failed, the application it may type into could not be focused,
+ * or it no longer exists.
+ */
+export type ActionFailure = { kind: 'failed'; detail: string } | { kind: 'unfocused' } | { kind: 'missing' };
+
+/**
  * Type of shortcut-triggered record.
  */
 export type Entry = {
@@ -177,6 +183,8 @@ export type Entry = {
   response?: string;
   /** Translation prompt data. */
   translation?: TranslationPrompt;
+  /** What the popup says above the text of an action that left no result. */
+  failure?: { title: string; reason: string; detail: string };
 } & ChatOptions;
 
 /**

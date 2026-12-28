@@ -18,7 +18,8 @@
     DEFAULT_ACTIONS,
     execute,
     GENERAL_ACTIONS,
-    PROCESS_ACTIONS
+    PROCESS_ACTIONS,
+    showFailure
   } from '$lib/executor';
   import { CaptureIcon } from '$lib/icons';
   import { m } from '$lib/paraglide/messages';
@@ -39,7 +40,7 @@
     toolbarPosition,
     toolbarSize
   } from '$lib/stores.svelte';
-  import type { AnnotationTool, OcrEngine, Rule, WindowPlacement } from '$lib/types';
+  import type { ActionFailure, AnnotationTool, OcrEngine, Rule, WindowPlacement } from '$lib/types';
   import { invoke } from '@tauri-apps/api/core';
   import { LogicalPosition, LogicalSize } from '@tauri-apps/api/dpi';
   import { emitTo, listen } from '@tauri-apps/api/event';
@@ -971,6 +972,7 @@
     if (partial) {
       rule.preview = false;
     }
+    let onFailure: ((failure: ActionFailure) => Promise<void>) | undefined;
     try {
       const isCurrent = createExecutionGuard();
       autoHideReady = false;
@@ -993,9 +995,12 @@
         if (!result.closed || !isCurrent() || requestId !== selectionRequestId) {
           return;
         }
+        // the recognized text is gone with its pin, so a failure shows it again with the reason
+        onFailure = (failure) => showFailure(rule, selectedText, failure, placement);
         // scripts may type, which would reach whatever application is in front
         if (!result.focusRestored && rule.action.startsWith(SCRIPT_MARK)) {
           console.warn(`Skipped ${rule.action}: the source application could not be focused`);
+          await onFailure({ kind: 'unfocused' });
           return;
         }
       }
@@ -1023,10 +1028,11 @@
         }
       } else {
         // execute the action normally
-        await execute(rule, selectedText, placement, () => isCurrent() && requestId === selectionRequestId);
+        await execute(rule, selectedText, placement, () => isCurrent() && requestId === selectionRequestId, onFailure);
       }
     } catch (error) {
       console.error(`Failed to execute action: ${error}`);
+      await onFailure?.({ kind: 'failed', detail: String(error) });
     }
   }
 
@@ -1096,23 +1102,27 @@
       if (!capture || capture.captureId !== captureId) {
         return;
       }
+      // a replayed result for a capture that already shows its actions changes nothing
+      if (status === 'done' && capture.status === 'done') {
+        return;
+      }
+      capture.status = status;
+      capture.error = error ?? '';
+      capture.alternative = alternative ?? null;
       if (status === 'done') {
-        // a replayed result for a capture that already shows its actions changes nothing
-        if (capture.status === 'done') {
-          return;
-        }
         const requestId = selectionRequestId;
-        const loaded = await loadActions(rules ?? [], text ?? '');
+        // previews can be slow, so the text can be copied before the actions join it
+        selection = text ?? '';
+        const [loaded] = await Promise.all([
+          loadActions(rules ?? [], selection),
+          rules?.some((rule) => rule.preview) && resizeToolbar(false, true)
+        ]);
         // another capture or selection may have taken the toolbar during the previews
         if (requestId !== selectionRequestId || capture?.captureId !== captureId) {
           return;
         }
         actions = loaded.actions;
-        selection = loaded.selection;
       }
-      capture.status = status;
-      capture.error = error ?? '';
-      capture.alternative = alternative ?? null;
       await resizeToolbar(false, true);
     });
     const unlistenAnnotations = listen<{ captureId: number; count: number }>('pin-annotations', (event) => {
