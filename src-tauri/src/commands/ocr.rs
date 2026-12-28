@@ -928,7 +928,6 @@ mod builtin {
                 stages.time("load", build_engine(model))?,
             ));
         }
-        }
         let run = engine
             .as_ref()
             .ok_or("Built-in PaddleOCR is not loaded")?
