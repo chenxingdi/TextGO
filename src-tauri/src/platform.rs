@@ -24,7 +24,7 @@ pub use macos::{
 pub use windows::{
     activate_focus_target, clipboard_change_count, get_app_id, get_cursor_location,
     get_focus_target, get_frontmost_app_id, get_frontmost_url, get_paste_anchor, get_selection,
-    get_selection_context, get_text_scale_factor, is_focus_target_active, is_focus_target_ready,
+    get_text_scale_factor, is_focus_target_active, is_focus_target_ready,
     is_ibeam_cursor, is_own_focus_target, select_pasted_text, FocusTarget, PasteAnchor,
 };
 

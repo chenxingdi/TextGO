@@ -7,7 +7,6 @@ use log::{debug, warn};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
@@ -925,12 +924,13 @@ mod builtin {
         if engine.as_ref().is_none_or(|(loaded, _)| loaded != model) {
             *engine = Some((
                 model.to_string(),
-                stages.time("load", build_engine(model))?,
+                stages.time("load", || build_engine(model))?,
             ));
         }
         let run = engine
             .as_ref()
             .ok_or("Built-in PaddleOCR is not loaded")?
+            .1
             .run_with_metrics_from_image(&padded.image);
         // scheduled while the engine is still locked, so the release cannot slip in before
         schedule_idle_release();
@@ -984,7 +984,7 @@ mod builtin {
         #[test]
         fn bundled_models_recognize_lines_with_positions() {
             // 640x200 image with three lines of 14pt text at about 2x scale
-            let result = super::recognize(super::super::WARM_UP_IMAGE, None)
+            let result = super::recognize(super::super::WARM_UP_IMAGE)
                 .expect("built-in PaddleOCR should run");
             let texts: Vec<&str> = result.lines.iter().map(|line| line.text.as_str()).collect();
             assert_eq!(
@@ -1010,7 +1010,7 @@ mod builtin {
         fn tightly_captured_lines_are_recognized() {
             let image = image::load_from_memory(super::super::WARM_UP_IMAGE).unwrap();
             let gray = image.to_luma8();
-            let lines = super::recognize(super::super::WARM_UP_IMAGE, None)
+            let lines = super::recognize(super::super::WARM_UP_IMAGE)
                 .unwrap()
                 .lines;
             assert_eq!(lines.len(), 3);
@@ -1035,7 +1035,7 @@ mod builtin {
                     )
                     .unwrap();
 
-                let result = super::recognize(&capture, None).unwrap();
+                let result = super::recognize(&capture).unwrap();
                 assert_eq!(result.text, line.text, "{width}x{height} capture");
                 // the box stays within the capture
                 let found = &result.lines[0];
@@ -1104,9 +1104,9 @@ mod builtin {
             let mut capture = image::RgbImage::from_pixel(5088, 688, super::border_color(&text));
             image::imageops::replace(&mut capture, &text, 40, 260);
 
-            let alone = super::recognize(&encode(&text), None).unwrap();
+            let alone = super::recognize(&encode(&text)).unwrap();
             assert_eq!(alone.lines.len(), 3, "{:?}", alone.text);
-            let wide = super::recognize(&encode(&capture), None).unwrap();
+            let wide = super::recognize(&encode(&capture)).unwrap();
             // look-alike glyphs such as O and 0 may be read differently from the tight capture,
             // but scaling the wide capture down for detection must not lose lines or characters
             let lengths = |result: &super::super::OcrResult| -> Vec<usize> {

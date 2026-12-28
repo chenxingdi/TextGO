@@ -11,7 +11,7 @@ use crate::{CONTEXT_LIMIT, FORCE_GET_SELECTION, MANUAL_CONTEXT, SELECTION_CONTEX
 use clipboard_rs::Clipboard;
 use log::{debug, warn};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::AppHandle;
 
 // maximum wait time in milliseconds for clipboard to update
