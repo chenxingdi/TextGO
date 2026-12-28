@@ -12,6 +12,7 @@ import {
   TOOLBAR_POSITION_OFFSET,
   TRIPLE_CLICK_SHORTCUT
 } from '$lib/constants';
+import { PROVIDER_API_KEY_SETTINGS, resolveProviderConflicts } from '$lib/providers';
 import { isSystemTheme, type Theme, type ThemeSetting } from '$lib/theme';
 import type {
   CustomLLMProvider,
@@ -429,14 +430,31 @@ export const ollamaHost = persisted<string>('ollamaHost', '');
 // LM Studio service address
 export const lmstudioHost = persisted<string>('lmstudioHost', '');
 
+// load the models of changed screenshot OCR settings before the next capture needs them; waits for
+// the choice to settle, as Apple Vision takes seconds to load them for every language
+const preloadOcrEngine = debounce(() => {
+  if (getCurrentWindow().label === 'main') {
+    invoke('preload_ocr_engine').catch((error) => console.error(`Failed to preload OCR engine: ${error}`));
+  }
+}, 1000);
+
 // screenshot OCR engine
-export const ocrEngine = persisted<OcrEngine>('ocrEngine', 'system');
+export const ocrEngine = persisted<OcrEngine>('ocrEngine', 'system', { onchange: preloadOcrEngine });
 
 // PaddleOCR model size; switching reloads the embedded models
-export const paddleModel = persisted<PaddleModel>('paddleModel', 'small');
+export const paddleModel = persisted<PaddleModel>('paddleModel', 'small', { onchange: preloadOcrEngine });
 
-// language Windows OCR reads as a BCP-47 tag; empty uses the user's profile languages
-export const ocrLanguage = persisted<string>('ocrLanguage', '');
+// language the system OCR engine reads as a BCP-47 tag; empty uses the user's profile languages
+// on Windows and detects the language on macOS
+export const ocrLanguage = persisted<string>('ocrLanguage', '', { onchange: preloadOcrEngine });
+
+// Apple Vision recognition level; fast reads Latin-script languages only
+export const ocrRecognitionLevel = persisted<'accurate' | 'fast'>('ocrRecognitionLevel', 'accurate', {
+  onchange: preloadOcrEngine
+});
+
+// write the lines of each recognized paragraph on one line instead of keeping every line break
+export const ocrMergeLines = persisted<boolean>('ocrMergeLines', false);
 
 // recognize screenshots as soon as they are taken instead of waiting for the OCR button
 export const ocrAutoRecognize = persisted<boolean>('ocrAutoRecognize', true);
@@ -458,3 +476,41 @@ export const providers = persisted<CustomLLMProvider[]>('providers', [], {
   encrypt: (providers) => providers.map((p) => ({ ...p, apiKey: encrypt(p.apiKey) })),
   decrypt: (providers) => providers.map((p) => ({ ...p, apiKey: decrypt(p.apiKey) }))
 });
+
+// rename stored custom providers that collide with built-in ones (DeepSeek became built-in in v1.2.0),
+// once in the main window so other windows pick up the result through the usual store sync
+if (getCurrentWindow().label === 'main') {
+  const apiKeyStores: Record<string, { current: string; ready: Promise<void> }> = {
+    openrouterApiKey,
+    openaiApiKey,
+    anthropicApiKey,
+    geminiApiKey,
+    xaiApiKey,
+    deepseekApiKey
+  };
+  Promise.all([providers.ready, prompts.ready, entries.ready, ...Object.values(apiKeyStores).map((s) => s.ready)])
+    .then(() => {
+      const resolved = resolveProviderConflicts(
+        {
+          providers: $state.snapshot(providers.current),
+          prompts: $state.snapshot(prompts.current),
+          entries: $state.snapshot(entries.current)
+        },
+        (provider) => {
+          const setting = PROVIDER_API_KEY_SETTINGS[provider];
+          return !setting || Boolean(apiKeyStores[setting]?.current.trim());
+        }
+      );
+      if (resolved.providers) {
+        providers.current = resolved.providers as CustomLLMProvider[];
+        console.info('Renamed custom LLM providers that conflict with built-in or other providers.');
+      }
+      if (resolved.prompts) {
+        prompts.current = resolved.prompts as Prompt[];
+      }
+      if (resolved.entries) {
+        entries.current = resolved.entries as Entry[];
+      }
+    })
+    .catch((error) => console.error(`Failed to resolve custom LLM provider names: ${error}`));
+}

@@ -132,6 +132,15 @@ tauri_panel! {
     panel_event!(ToolbarPanelEventHandler {})
 }
 
+/// Take a panel off the screen at once when it is hidden.
+///
+/// AppKit fades panels out by default, which would keep the selection overlay over a finished pin
+/// for about 0.15 seconds.
+#[cfg(target_os = "macos")]
+fn hide_without_fading(panel: &objc2_app_kit::NSWindow) {
+    panel.setAnimationBehavior(objc2_app_kit::NSWindowAnimationBehavior::None);
+}
+
 // define screenshot OCR selection panel for macOS
 // (a separate module because each tauri_panel! invocation imports the same helpers)
 #[cfg(target_os = "macos")]
@@ -183,6 +192,7 @@ mod capture_panel {
                 .into(),
         );
         panel.set_event_handler(Some(handler.as_ref()));
+        crate::hide_without_fading(panel.as_panel());
     }
 }
 
@@ -216,6 +226,7 @@ mod pin_panel {
         panel.set_level(PanelLevel::Floating.value());
         panel.set_style_mask(StyleMask::empty().nonactivating_panel().into());
         panel.set_collection_behavior(CollectionBehavior::new().full_screen_auxiliary().into());
+        crate::hide_without_fading(panel.as_panel());
     }
 }
 
@@ -346,6 +357,7 @@ pub fn run() {
             get_pin_position,
             get_pinned_capture,
             get_ocr_languages,
+            preload_ocr_engine,
             recognize_captured_image
         ])
         .build(tauri::generate_context!())
@@ -396,9 +408,7 @@ fn setup_app(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let warm_up_handle = app_handle.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(OCR_WARM_UP_DELAY_SECS)).await;
-        if has_ocr_shortcut(&warm_up_handle) {
-            warm_up_ocr_engine(&warm_up_handle);
-        }
+        warm_up_ocr_after_startup(&warm_up_handle);
     });
 
     // setup system tray
@@ -467,6 +477,8 @@ fn setup_app(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 
                     // attach the event handler
                     panel.set_event_handler(Some(handler.as_ref()));
+
+                    hide_without_fading(panel.as_panel());
                 }
             }
 

@@ -72,6 +72,8 @@ const guardCode = transpile(functionNamed(read('src/lib/executor.ts'), 'createEx
 const mouseShortcutCode = transpile(functionNamed(read('src/lib/helpers.ts'), 'isMouseShortcut'));
 const constantsCode = transpile(read('src/lib/constants.ts'), ts.ModuleKind.CommonJS);
 const shortcutCode = transpile(read('src/lib/shortcut.ts'), ts.ModuleKind.CommonJS);
+const executorSource = read('src/lib/executor.ts');
+const executorCode = transpile(executorSource, ts.ModuleKind.CommonJS);
 
 function sharedStorage() {
   const storage = new Map();
@@ -91,7 +93,73 @@ function sharedStorage() {
 const OCR_SHORTCUT = 'Meta+Shift+KeyZ';
 const KEYBOARD_SHORTCUT = 'Control+Shift+KeyT';
 
-function managerFixture() {
+// messages of the Chinese interface, the way Paraglide compiles them
+const zhMessages = JSON.parse(read('messages/zh-CN.json'));
+const messages = new Proxy(
+  {},
+  {
+    get:
+      (_, key) =>
+      (inputs = {}) => {
+        assert.ok(key in zhMessages, `Missing message: ${String(key)}`);
+        return zhMessages[key].replace(/\{(\w+)\}/g, (_, name) => inputs[name]);
+      }
+  }
+);
+
+// The real executor.ts, running scripts in `context` as the WebView does.
+function loadExecutor(context, { constants, isMouseShortcut, invoke, scripts }) {
+  const setting = (current) => ({ current, ready: Promise.resolve() });
+  const modules = {
+    '$lib/constants': constants,
+    '$lib/context': {
+      appName: (appId) =>
+        appId
+          ? String(appId)
+              .split(/[\\/]/)
+              .at(-1)
+              .replace(/\.exe$/i, '')
+          : ''
+    },
+    '$lib/helpers': { isMouseShortcut },
+    '$lib/icons': { ModelContextProtocol: {} },
+    '$lib/matcher': { NATURAL_CASES: [], guessNaturalLanguage: async () => '' },
+    '$lib/paraglide/messages': { m: messages },
+    '$lib/stores.svelte': {
+      denoPath: setting(''),
+      nodePath: setting(''),
+      pythonPath: setting(''),
+      entries: setting([]),
+      historySize: setting(5),
+      prompts: setting([]),
+      scripts: setting(scripts),
+      searchers: setting([]),
+      // this fork adds selection context for AI requests
+      smartContext: setting(false)
+    },
+    '$lib/evaluator': {
+      evaluateAction: async (data, code) =>
+        runInContext(`(async (data) => { ${code}\nreturn process(data); })`, context)(data)
+    },
+    '@tauri-apps/api/core': { invoke },
+    '@tauri-apps/plugin-opener': { openPath: async () => {}, openUrl: async () => {} },
+    '@tauri-apps/plugin-os': { type: () => 'windows' }
+  };
+  const load = (id) => {
+    if (id.startsWith('phosphor-svelte/')) return {};
+    return modules[id] ?? require(id);
+  };
+  context._keyboard = { press: (key) => invoke('send_key', { key }) };
+  const exports = {};
+  runInContext(`(function(require, exports) { ${executorCode}\n})`, context, { filename: 'executor.ts' })(
+    load,
+    exports
+  );
+  return exports;
+}
+
+// `scripts` replaces the recording stub with the real executor; `onInvoke` answers native commands
+function managerFixture({ scripts, onInvoke } = {}) {
   const calls = [];
   const emits = [];
   const errors = [];
@@ -133,20 +201,39 @@ function managerFixture() {
     }
     return rules;
   };
-  const recognition = (captureId) => {
-    if (!recognitions.has(captureId)) recognitions.set(captureId, deferred());
-    return recognitions.get(captureId);
+  // one pending reading per capture and engine; the system engine is the one chosen in settings
+  const readings = [];
+  const recognition = (captureId, engine = 'system') => {
+    const key = `${captureId}/${engine}`;
+    if (!recognitions.has(key)) recognitions.set(key, deferred());
+    return recognitions.get(key);
   };
 
+  const invoke = async (command, args) => {
+    calls.push({ command, args: plain(args ?? {}) });
+    return onInvoke?.(command, args);
+  };
   const modules = {
-    '$lib/executor': { createExecutionGuard, execute: async (rule, selection) => executions.push({ rule, selection }) },
+    '$lib/executor': scripts
+      ? loadExecutor(context, { constants, isMouseShortcut, invoke, scripts })
+      : {
+          createExecutionGuard,
+          execute: async (rule, selection) => executions.push({ rule, selection }),
+          onlyCopies: async () => false
+        },
     '$lib/stores.svelte': stores,
     '$lib/matcher': {
       matchAll: async (text, rules) => match(rules),
       matchOne: async (text, rules) => (await match(rules))[0] ?? null
     },
-    '$lib/ocr': { recognizeCapture: (captureId) => recognition(captureId).promise },
-    '@tauri-apps/api/core': { invoke: async (command, args) => calls.push({ command, args: plain(args) }) },
+    '$lib/ocr': {
+      selectedOcrEngine: async () => 'system',
+      recognizeCapture: (captureId, engine) => {
+        readings.push([captureId, engine]);
+        return recognition(captureId, engine).promise;
+      }
+    },
+    '@tauri-apps/api/core': { invoke },
     '@tauri-apps/api/event': {
       listen: async (event, handler) => listeners.set(event, handler),
       emitTo: async (target, event, payload) => emits.push([target, event, plain(payload)])
@@ -170,6 +257,7 @@ function managerFixture() {
     constants,
     nextMatchGate,
     recognition,
+    readings,
     // deliver a native event the way Tauri calls a registered listener
     emit: (event, payload) => listeners.get(event)?.({ event, payload }),
     runTimers: async () => {
@@ -317,6 +405,351 @@ test('OCR captures skip saved copy, cut and paste rules; keyboard selections kee
   );
 });
 
+const captureStatuses = (f) =>
+  f.emits.filter(([target, event]) => target === 'toolbar' && event === 'capture-ocr').map(([, , payload]) => payload);
+const pinPayloads = (f) =>
+  f.emits.filter(([target, event]) => target === 'pin' && event === 'pin-ocr').map(([, , payload]) => payload);
+
+test('an empty or failed reading offers the engine that has not read the capture yet', async () => {
+  for (const outcome of ['empty', 'error']) {
+    const f = managerFixture();
+    f.stores.shortcuts.current[OCR_SHORTCUT] = { mode: 'toolbar', rules: [ordinaryRule(OCR_SHORTCUT)], ocr: true };
+    f.stores.ocrAutoRecognize.current = true;
+    await flush();
+
+    const capture = f.emit('ocr', { shortcut: OCR_SHORTCUT, appId: 'com.example', captureId: 1 });
+    await flush();
+    if (outcome === 'empty') f.recognition(1).resolve({ text: ' ', lines: [] });
+    else f.recognition(1).reject('system failed');
+    await capture;
+    assert.deepEqual(captureStatuses(f).at(-1).alternative, 'paddle_builtin', outcome);
+
+    // the toolbar asks for it; once both engines have read the capture, none is offered
+    const retry = f.emit('ocr-recognize', { captureId: 1, engine: 'paddle_builtin' });
+    await flush();
+    f.recognition(1, 'paddle_builtin').reject('built-in failed');
+    await retry;
+    assert.deepEqual(
+      f.readings,
+      [
+        [1, 'system'],
+        [1, 'paddle_builtin']
+      ],
+      outcome
+    );
+    assert.deepEqual(
+      captureStatuses(f).at(-1),
+      { captureId: 1, status: 'error', error: 'built-in failed', alternative: null },
+      outcome
+    );
+    assert.equal(f.errors.filter(([message]) => !message.startsWith('Screenshot OCR failed')).length, 0);
+  }
+});
+
+test('a Quick Mode failure offers the other engine in the toolbar it shows', async () => {
+  const f = managerFixture();
+  f.stores.shortcuts.current[OCR_SHORTCUT] = { mode: 'quiet', rules: [], ocr: true };
+  await flush();
+  const capture = f.emit('ocr', { shortcut: OCR_SHORTCUT, appId: 'com.example', captureId: 1 });
+  await flush();
+  f.recognition(1).reject('system failed');
+  await capture;
+  f.emits.length = 0;
+  await f.emit('capture-status-request', { captureId: 1 });
+  assert.deepEqual(captureStatuses(f), [
+    { captureId: 1, status: 'error', error: 'system failed', alternative: 'paddle_builtin' }
+  ]);
+});
+
+test('the built-in engine standing in for the system one is noticed once and offers no other engine', async () => {
+  const f = managerFixture();
+  f.stores.shortcuts.current[OCR_SHORTCUT] = { mode: 'toolbar', rules: [], ocr: true };
+  f.stores.ocrAutoRecognize.current = true;
+  await flush();
+
+  const first = f.emit('ocr', { shortcut: OCR_SHORTCUT, appId: 'com.example', captureId: 1 });
+  await flush();
+  f.recognition(1).resolve({ text: '', lines: [], fallback: true });
+  await first;
+  assert.equal(pinPayloads(f).at(-1).notice, 'fallback');
+  assert.equal(captureStatuses(f).at(-1).alternative, null);
+
+  const second = f.emit('ocr', { shortcut: OCR_SHORTCUT, appId: 'com.example', captureId: 2 });
+  await flush();
+  f.recognition(2).resolve({ text: 'text', lines: [], fallback: true });
+  await second;
+  assert.equal(pinPayloads(f).at(-1).captureId, 2);
+  assert.equal('notice' in pinPayloads(f).at(-1), false);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Quick Mode outcomes: the real shortcut.ts and executor.ts together
+// ---------------------------------------------------------------------------------------------
+
+const SCRIPTS = [
+  { id: 'upper', lang: 'javascript', script: 'function process(data) { return data.selection.toUpperCase(); }' },
+  { id: 'broken', lang: 'javascript', script: 'function process(data) { return data.missing.length; }' },
+  { id: 'typer', lang: 'javascript', script: "function process() { _keyboard.press('a'); return ''; }" },
+  { id: 'python', lang: 'python', script: '' }
+];
+
+// Take a Quick Mode screenshot whose text is matched by one rule, or by none.
+async function quickCapture(rule, { native = {}, during } = {}) {
+  const f = managerFixture({
+    scripts: SCRIPTS,
+    onInvoke: async (command, args) => {
+      if (command in native) return native[command](f, args);
+      if (command === 'close_pin') {
+        await f.emit('pin-closed', { captureId: args.captureId });
+        return { closed: true, focusRestored: true };
+      }
+      if (command === 'execute_javascript') throw 'JavaScript runtime not found. Please install Node.js or Deno.';
+      return '';
+    }
+  });
+  const rules = rule ? [{ id: 'rule', shortcut: OCR_SHORTCUT, case: '', ...rule }] : [];
+  f.stores.shortcuts.current[OCR_SHORTCUT] = { mode: 'quiet', rules, ocr: true };
+  await flush();
+  const capture = f.emit('ocr', { shortcut: OCR_SHORTCUT, appId: 'com.example', captureId: 1 });
+  await flush();
+  f.recognition(1).resolve({ text: 'recognized', lines: [] });
+  await flush();
+  await during?.(f);
+  await capture;
+  const beforeTimers = f.calls.length;
+  await f.runTimers();
+  const commands = (calls) => calls.map(({ command }) => command).filter((name) => name !== 'get_clipboard_text');
+  return {
+    ...f,
+    commands: commands(f.calls.slice(0, beforeTimers)),
+    later: commands(f.calls.slice(beforeTimers)),
+    popups: f.calls.filter(({ command }) => command === 'show_popup').map(({ args }) => JSON.parse(args.payload)),
+    copied: f.calls.filter(({ command }) => command === 'set_clipboard_text').map(({ args }) => args.text),
+    notices: pinPayloads(f)
+      .map(({ notice }) => notice)
+      .filter(Boolean)
+  };
+}
+
+test('Quick Mode shows the text of a failed action with the reason', async () => {
+  const cases = [
+    // the script's own error, not that no other runtime could be tried
+    [{ action: 'script-broken', outputMode: 'popup' }, {}, '脚本“broken”执行失败', /^TypeError: /],
+    [
+      { action: 'script-python', outputMode: 'popup' },
+      {
+        execute_python: () => {
+          throw 'Python execution failed:\n\nTraceback (most recent call last):\n  File "<string>", line 7\nKeyError: \'nope\'\n';
+        }
+      },
+      '脚本“python”执行失败',
+      /^KeyError: 'nope'$/
+    ],
+    [
+      { action: 'script-upper', outputMode: 'replace' },
+      { close_pin: () => ({ closed: true, focusRestored: false }) },
+      '脚本“upper”没有执行',
+      /^无法切回截图前的应用/
+    ],
+    [{ action: 'script-deleted', outputMode: 'popup' }, {}, '脚本“deleted”没有执行', /^脚本已被删除/],
+    [{ action: 'prompt-deleted', outputMode: 'popup' }, {}, '提示词“deleted”没有执行', /^提示词已被删除/],
+    [
+      { action: 'script-upper', clipboard: true },
+      {
+        set_clipboard_text: () => {
+          throw 'clipboard is locked';
+        }
+      },
+      '脚本“upper”执行失败',
+      /^clipboard is locked$/
+    ]
+  ];
+  for (const [rule, native, title, reason] of cases) {
+    const f = await quickCapture(rule, { native });
+    assert.equal(f.popups.length, 1, title);
+    const [popup] = f.popups;
+    assert.equal(popup.failure.title, title);
+    assert.match(popup.failure.reason, reason);
+    assert.ok(popup.failure.detail.includes(popup.failure.reason), title);
+    assert.equal(popup.result, 'recognized', title);
+    // the popup must neither copy the text by itself nor start a conversation
+    assert.equal(popup.copyOnPopup, undefined, title);
+    assert.equal(popup.actionType, undefined, title);
+    assert.equal(f.commands.filter((command) => command === 'close_pin').length, 1, title);
+    assert.ok(f.commands.indexOf('close_pin') < f.commands.indexOf('show_popup'), title);
+    assert.deepEqual(f.notices, [], title);
+  }
+});
+
+test('Quick Mode says when an action has copied its result, unless the action may type', async () => {
+  for (const [action, text] of [
+    ['script-upper', 'RECOGNIZED'],
+    ['constant_case', 'RECOGNIZED']
+  ]) {
+    const f = await quickCapture({ action, clipboard: true });
+    assert.deepEqual(f.copied, [text], action);
+    assert.deepEqual(f.notices, ['copied'], action);
+    // the pin closes after its notice has been seen
+    assert.deepEqual([f.commands, f.later], [['set_clipboard_text'], ['close_pin']], action);
+    assert.deepEqual(f.popups, []);
+  }
+
+  // a script that may type runs only after the source application has the focus again
+  const python = await quickCapture(
+    { action: 'script-python', clipboard: true },
+    { native: { execute_python: () => 'result' } }
+  );
+  assert.deepEqual(python.commands, ['close_pin', 'execute_python', 'set_clipboard_text']);
+  assert.deepEqual([python.copied, python.notices], [['result'], []]);
+  const typer = await quickCapture({ action: 'script-typer', clipboard: true });
+  assert.deepEqual(typer.commands, ['close_pin', 'send_key', 'set_clipboard_text']);
+  assert.deepEqual(typer.notices, []);
+
+  // an action that opens something is not about copying
+  const popup = await quickCapture({ action: 'script-upper', outputMode: 'popup', clipboard: true });
+  assert.deepEqual(popup.commands, ['close_pin', 'show_popup']);
+  assert.equal(popup.popups[0].failure, undefined);
+  assert.equal(popup.popups[0].result, 'RECOGNIZED');
+});
+
+test('Quick Mode stays silent about an action whose pin was closed or that was superseded', async () => {
+  for (const outcome of ['copied', 'failed']) {
+    const gate = deferred();
+    const f = await quickCapture(
+      { action: 'script-upper', clipboard: true },
+      {
+        native: {
+          set_clipboard_text: async () => {
+            await gate.promise;
+            if (outcome === 'failed') throw 'clipboard is locked';
+          }
+        },
+        during: async (f) => {
+          await f.emit('pin-closed', { captureId: 1 });
+          gate.resolve();
+        }
+      }
+    );
+    assert.deepEqual([f.notices, f.popups, f.later], [[], [], []], outcome);
+  }
+
+  // copying text elsewhere discards the result, so the pin closes without calling it copied
+  const gate = deferred();
+  const superseded = await quickCapture(
+    { action: 'constant_case', clipboard: true },
+    {
+      native: { get_clipboard_text: () => gate.promise },
+      during: async (f) => {
+        await f.emit('shortcut', { shortcut: f.constants.DBCLICK_SHORTCUT, captureId: 5, pending: true });
+        gate.resolve('');
+      }
+    }
+  );
+  assert.deepEqual([superseded.copied, superseded.notices, superseded.later], [[], [], ['close_pin']]);
+});
+
+test('Quick Mode offers text it could not copy in the docked toolbar', async () => {
+  const locked = () => {
+    throw 'clipboard is locked';
+  };
+  const f = await quickCapture(null, { native: { set_clipboard_text: locked } });
+  assert.deepEqual(f.toolbars(), [{ capture: 1 }]);
+  assert.deepEqual(pinPayloads(f).at(-1), { captureId: 1, text: 'recognized', lines: [] });
+  await f.emit('capture-status-request', { captureId: 1 });
+  assert.deepEqual(captureStatuses(f).at(-1), { captureId: 1, status: 'done', rules: [], selection: 'recognized' });
+  assert.deepEqual([f.notices, f.popups, f.later], [[], [], []]);
+
+  const copied = await quickCapture(null);
+  assert.deepEqual([copied.copied, copied.notices, copied.toolbars()], [['recognized'], ['copied'], []]);
+});
+
+test('an ordinary selection keeps failing silently, with the same errors as before', async () => {
+  const f = managerFixture();
+  const calls = [];
+  let clipboard = async () => {};
+  const context = createContext({ console: { debug() {}, error() {} }, crypto: { randomUUID }, ...sharedStorage() });
+  const executor = loadExecutor(context, {
+    constants: f.constants,
+    isMouseShortcut: () => false,
+    invoke: async (command) => {
+      calls.push(command);
+      if (command === 'execute_javascript') throw 'no runtime';
+      if (command === 'set_clipboard_text') return clipboard();
+      return '';
+    },
+    scripts: SCRIPTS
+  });
+  const rule = (action, extra) => ({ id: action, shortcut: KEYBOARD_SHORTCUT, case: '', action, ...extra });
+  assert.equal(await executor.execute(rule('script-broken', { outputMode: 'popup' }), 'text'), '');
+  assert.equal(await executor.execute(rule('script-deleted', { outputMode: 'popup' }), 'text'), '');
+  assert.equal(calls.includes('show_popup'), false);
+  clipboard = async () => {
+    throw 'clipboard is locked';
+  };
+  await assert.rejects(executor.execute(rule('script-upper', { clipboard: true }), 'text'), (error) => {
+    assert.equal(error, 'clipboard is locked');
+    return true;
+  });
+});
+
+test('the reason shown for a failed script is the line that says what went wrong', () => {
+  const failureText = runInContext(
+    transpile(
+      `${functionNamed(executorSource, 'readableError')}\n${functionNamed(executorSource, 'summarizeError')}\n` +
+        '((error: string) => summarizeError(readableError(error)))'
+    ),
+    createContext({ unescape: require('es-toolkit/string').unescape })
+  );
+  const nodeFrames = '    at process ([eval]:4:78)\n    at [eval]:5:16\n\nNode.js v24.7.0\n';
+  const samples = [
+    // Node.js, after debug output and a source excerpt
+    [
+      `JavaScript execution failed:\n\ndebug line\n[eval]:4\nreturn data.foo.bar; }\n      ^\n\nTypeError: Cannot read properties of undefined (reading 'bar')\n${nodeFrames}`,
+      "TypeError: Cannot read properties of undefined (reading 'bar')"
+    ],
+    [
+      'JavaScript execution failed:\n\n[eval]:4\nthrow "plain text"; }\n^\nplain text\n(Use `node --trace-uncaught ...` to show where the exception was thrown)\n\nNode.js v24.7.0\n',
+      'plain text'
+    ],
+    // Deno, with terminal colors
+    [
+      "JavaScript execution failed:\n\n\x1b[0m\x1b[1m\x1b[31merror\x1b[0m: Uncaught (in promise) TypeError: Cannot read properties of undefined (reading 'bar')\nfunction process(data){}\n\x1b[0m\x1b[31m   ^\x1b[0m\n    at \x1b[0m\x1b[1mprocess\x1b[0m (file:///x.mts:4:78)\n",
+      "TypeError: Cannot read properties of undefined (reading 'bar')"
+    ],
+    [
+      "JavaScript execution failed:\n\nerror: The module's source code could not be parsed: Expected ident at file:///x.mts:4:48\n\n  function process(data){\n        ~\n",
+      "The module's source code could not be parsed: Expected ident at file:///x.mts:4:48"
+    ],
+    // Python, with a cause and with a message of two lines
+    [
+      'Python execution failed:\n\nTraceback (most recent call last):\nZeroDivisionError: division by zero\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File "<string>", line 10, in <module>\nRuntimeError: could not parse\n',
+      'RuntimeError: could not parse'
+    ],
+    [
+      'Python execution failed:\n\nTraceback (most recent call last):\n  File "<string>", line 6, in process\nValueError: line one\nline two\n',
+      'ValueError: line one'
+    ],
+    ['Python execution failed:\n\nstop here\n', 'stop here'],
+    // shells
+    [
+      'Shell script execution failed:\n\nsh: line 1: nosuchcmd: command not found\n',
+      'sh: line 1: nosuchcmd: command not found'
+    ],
+    ['Shell script execution failed:\n\n', ''],
+    [
+      'PowerShell script execution failed:\n\n#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">Get-Item : Cannot find path \'C:\\a &amp; b\' because it does not exist._x000D__x000A_</S><S S="Error">At line:14 char:1_x000D__x000A_</S><S S="Error">+ Get-Item \'C:\\a &amp; b\'_x000D__x000A_</S><S S="Error">    + FullyQualifiedErrorId : PathNotFound_x000D__x000A_</S></Objs>',
+      "Get-Item : Cannot find path 'C:\\a & b' because it does not exist."
+    ],
+    // scripts that use the keyboard in the WebView, and native errors
+    [
+      'Error: JavaScript execution failed in WebView: TypeError: null is not an object',
+      'TypeError: null is not an object'
+    ],
+    ['Python interpreter not found. Please install Python.', 'Python interpreter not found. Please install Python.']
+  ];
+  for (const [error, reason] of samples) assert.equal(failureText(error), reason);
+});
+
 // ---------------------------------------------------------------------------------------------
 // Toolbar: the real setup, preview loading, action execution and listeners of the toolbar page
 // ---------------------------------------------------------------------------------------------
@@ -332,8 +765,11 @@ function toolbarFixture(onInvoke) {
   const calls = [];
   const errors = [];
   const executions = [];
+  const failures = [];
   const previews = new Map();
   const previewRuns = [];
+  // what the toolbar held each time its window was fitted to it
+  const sizes = [];
   const { localStorage } = sharedStorage();
   const context = createContext({
     console: { debug() {}, warn() {}, error: (...args) => errors.push(args) },
@@ -350,27 +786,30 @@ function toolbarFixture(onInvoke) {
     annotationCount: 0,
     actions: [],
     selection: '',
+    pinSelection: '',
     initialized: false,
     selectionRequestId: 0,
     autoHideReady: false,
     pointerInside: false,
     // collaborators
     mapToAction: (rule) => ({ id: rule.action, label: rule.action, rule }),
-    execute: async (rule, text, placement, isCurrent) => {
+    execute: async (rule, text, placement, isCurrent, onFailure) => {
       if (rule.preview) {
         previewRuns.push(text);
         if (!previews.has(text)) previews.set(text, deferred());
         return previews.get(text).promise;
       }
-      executions.push({ rule: plain(rule), text, current: isCurrent() });
+      executions.push({ rule: plain(rule), text, current: isCurrent(), onFailure });
       return '';
     },
+    showFailure: async (rule, text, failure, placement) =>
+      failures.push(plain({ action: rule.action, text, failure, placement })),
     invoke: async (command, args) => {
       calls.push({ command, args: plain(args ?? {}) });
       return onInvoke?.(command, args);
     },
     emitTo: async () => {},
-    resizeToolbar: async () => {},
+    resizeToolbar: async () => sizes.push(plain([context.capture?.status, context.actions.map(({ label }) => label)])),
     windowPlacement: async () => ({ monitor: 'primary' }),
     currentWindow: { hide: async () => calls.push({ command: 'hide' }) },
     clearAutoHideTimer() {},
@@ -383,7 +822,9 @@ function toolbarFixture(onInvoke) {
     calls,
     errors,
     executions,
+    failures,
     previewRuns,
+    sizes,
     preview: (text) => {
       if (!previews.has(text)) previews.set(text, deferred());
       return previews.get(text);
@@ -419,7 +860,7 @@ test('P1-4: previews finishing in reverse order cannot replace the newer capture
   await doneA;
 
   assert.deepEqual(f.state(), {
-    capture: { captureId: 2, status: 'done', error: '' },
+    capture: { captureId: 2, status: 'done', error: '', alternative: null },
     selection: 'text B',
     actions: ['preview B']
   });
@@ -441,6 +882,35 @@ test('P1-4: a replayed result for a capture that already shows its actions chang
   assert.equal(f.state().capture.status, 'done');
 });
 
+test('the recognized text can be used before slow previews finish', async () => {
+  const f = toolbarFixture();
+  f.showToolbar(pinned(1));
+  await flush();
+  f.sizes.length = 0;
+  const done = f.captureOcr({ captureId: 1, status: 'done', rules: [previewRule()], selection: 'text A' });
+  await flush();
+  assert.equal(f.state().capture.status, 'done');
+  assert.equal(f.state().selection, 'text A');
+  assert.deepEqual(f.state().actions, []);
+  // the same result again must not start the previews twice
+  await f.captureOcr({ captureId: 1, status: 'done', rules: [previewRule()], selection: 'text A' });
+  f.preview('text A').resolve('preview A');
+  await done;
+  assert.deepEqual(f.previewRuns, ['text A']);
+  assert.deepEqual(f.sizes, [
+    ['done', []],
+    ['done', ['preview A']]
+  ]);
+
+  // without previews the toolbar grows once, with its actions
+  const plainRules = toolbarFixture();
+  plainRules.showToolbar(pinned(1));
+  await flush();
+  plainRules.sizes.length = 0;
+  await plainRules.captureOcr({ captureId: 1, status: 'done', rules: [{ action: 'snake_case' }], selection: 'text' });
+  assert.deepEqual(plainRules.sizes, [['done', ['snake_case']]]);
+});
+
 test('P1-4: an ordinary selection that replaces a preview in progress keeps its own text', async () => {
   const f = toolbarFixture();
   f.showToolbar({ rules: [previewRule()], selection: 'first', mouse: true });
@@ -460,6 +930,39 @@ test('P1-4: an ordinary selection that replaces a preview in progress keeps its 
   );
 });
 
+test('only actions on a pinned capture show their failures', async () => {
+  const docked = dockedToolbar(() => ({ closed: true, focusRestored: true }));
+  docked.context.pinSelection = 'part';
+  await docked.context.executeAction(actionFor({ action: 'script-broken', outputMode: 'popup' }));
+  await docked.executions[0].onFailure({ kind: 'missing' });
+  assert.deepEqual(
+    docked.failures.map(({ text, failure }) => [text, failure.kind]),
+    [['part', 'missing']]
+  );
+
+  // a previewed result that cannot be copied is not lost either
+  const locked = toolbarFixture(async (command) => {
+    if (command === 'close_pin') return { closed: true, focusRestored: true };
+    if (command === 'set_clipboard_text') throw 'clipboard is locked';
+  });
+  Object.assign(locked.context, { docked: true, capture: { captureId: 7, status: 'done' }, selection: 'recognized' });
+  const copied = { action: 'snake_case', preview: true, clipboard: true };
+  await locked.context.executeAction(actionFor(copied));
+  assert.deepEqual(
+    locked.failures.map(({ text, failure }) => [text, failure]),
+    [['recognized', { kind: 'failed', detail: 'clipboard is locked' }]]
+  );
+
+  // text selected in an application is still there, so nothing is shown for it
+  const ordinary = toolbarFixture(async (command) => {
+    if (command === 'set_clipboard_text') throw 'clipboard is locked';
+  });
+  await ordinary.context.executeAction(actionFor({ action: 'script-broken', outputMode: 'popup' }));
+  assert.equal(ordinary.executions[0].onFailure, undefined);
+  await ordinary.context.executeAction(actionFor(copied));
+  assert.deepEqual(ordinary.failures, []);
+});
+
 // a toolbar docked under pin 7, with the action clicked for the recognized text
 function dockedToolbar(onClosePin) {
   const f = toolbarFixture(async (command, args) => {
@@ -467,7 +970,7 @@ function dockedToolbar(onClosePin) {
   });
   Object.assign(f.context, {
     docked: true,
-    capture: { captureId: 7, status: 'done', error: '' },
+    capture: { captureId: 7, status: 'done', error: '', alternative: null },
     selection: 'recognized',
     selectionRequestId: 3
   });
@@ -491,6 +994,19 @@ test('P1-2: a script never runs when the source application could not be focused
     const f = dockedToolbar(() => ({ closed: true, focusRestored: false }));
     await f.context.executeAction(actionFor({ action: 'script-typer', outputMode }));
     assert.deepEqual(f.executions, [], String(outputMode));
+    // the pin is closed, so its text is shown with the reason
+    assert.deepEqual(
+      f.failures,
+      [
+        {
+          action: 'script-typer',
+          text: 'recognized',
+          failure: { kind: 'unfocused' },
+          placement: { monitor: 'primary' }
+        }
+      ],
+      String(outputMode)
+    );
   }
   const f = dockedToolbar(() => ({ closed: true, focusRestored: true }));
   await f.context.executeAction(actionFor({ action: 'script-typer', outputMode: 'replace' }));
@@ -755,4 +1271,129 @@ test('text that would be hard to read on its sampled background falls back to bl
   // empty or truncated pixel data has no colors
   assert.equal(pickLineColors(new Uint8ClampedArray(0), 0, 0), null);
   assert.equal(pickLineColors(new Uint8ClampedArray(8), 4, 4), null);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Pin page: annotation history
+// ---------------------------------------------------------------------------------------------
+
+const historyCommand = runInContext(
+  transpile(`${functionNamed(pinSource, 'historyCommand')}\nhistoryCommand`),
+  createContext({})
+);
+const keyPress = (key, modifiers = {}) => ({ key, metaKey: false, ctrlKey: false, shiftKey: false, ...modifiers });
+
+test('Cmd/Ctrl+Z undoes, while Cmd/Ctrl+Shift+Z and Ctrl+Y redo instead of undoing again', () => {
+  for (const modifier of ['metaKey', 'ctrlKey']) {
+    assert.equal(historyCommand(keyPress('z', { [modifier]: true })), 'undo');
+    // with Shift held the key may be reported in either case
+    assert.equal(historyCommand(keyPress('Z', { [modifier]: true, shiftKey: true })), 'redo');
+    assert.equal(historyCommand(keyPress('z', { [modifier]: true, shiftKey: true })), 'redo');
+  }
+  assert.equal(historyCommand(keyPress('y', { ctrlKey: true })), 'redo');
+  // Cmd+Y is not redo on macOS, and keys without a modifier are left alone
+  assert.equal(historyCommand(keyPress('y', { metaKey: true })), null);
+  assert.equal(historyCommand(keyPress('z')), null);
+  assert.equal(historyCommand(keyPress('c', { metaKey: true })), null);
+});
+
+// the real undo, redo and pointer release of the pin page, drawing rectangles named by their color
+function pinHistoryFixture() {
+  const context = createContext({ reports: [] });
+  runInContext(
+    transpile(`
+      let shapes = [];
+      let undone = [];
+      let drawing = null;
+      let drag = null;
+      let dragPointer = null;
+      function reportAnnotations() {
+        reports.push(shapes.length);
+      }
+      ${functionNamed(pinSource, 'isVisibleShape')}
+      ${functionNamed(pinSource, 'undo')}
+      ${functionNamed(pinSource, 'redo')}
+      ${functionNamed(pinSource, 'handlePointerUp')}
+      globalThis.pin = {
+        draw(color) {
+          drawing = { tool: 'rectangle', color, width: 2, points: [{ x: 0, y: 0 }, { x: 10, y: 10 }] };
+          handlePointerUp();
+        },
+        undo,
+        redo,
+        shapes: () => shapes.map((shape) => shape.color)
+      };`),
+    context
+  );
+  return context;
+}
+
+test('redo brings back undone annotations in order until a new one is drawn', () => {
+  const { pin, reports } = pinHistoryFixture();
+  pin.draw('a');
+  pin.draw('b');
+  pin.draw('c');
+  pin.undo();
+  pin.undo();
+  assert.deepEqual(plain(pin.shapes()), ['a']);
+  pin.redo();
+  assert.deepEqual(plain(pin.shapes()), ['a', 'b']);
+  // a new annotation drops what was left to redo
+  pin.draw('d');
+  pin.redo();
+  assert.deepEqual(plain(pin.shapes()), ['a', 'b', 'd']);
+  for (let i = 0; i < 4; i++) pin.undo();
+  assert.deepEqual(plain(pin.shapes()), []);
+  for (let i = 0; i < 4; i++) pin.redo();
+  assert.deepEqual(plain(pin.shapes()), ['a', 'b', 'd']);
+  // the toolbar's undo button follows every change, and only changes
+  assert.deepEqual(reports, [1, 2, 3, 2, 1, 2, 3, 2, 1, 0, 1, 2, 3]);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Pin page: copied selections join lines the way the recognized text does
+// ---------------------------------------------------------------------------------------------
+
+const pinText = runInContext(
+  transpile(
+    `${functionNamed(pinSource, 'shownLines')}\n${functionNamed(pinSource, 'joinSelectedLines')}\n({ shownLines, joinSelectedLines })`
+  ),
+  createContext({})
+);
+const ocrLine = (text, separator, size = 10) => ({ text, x: 0, y: 0, width: size, height: size, angle: 0, separator });
+
+test('a selection across fragments of one row keeps the space or no space the full text has', () => {
+  // "用户名：张三 Status: Active\n截图识字" as the engine split it
+  const separators = [' ', '\n', '', ''];
+  const select = (...parts) => pinText.joinSelectedLines(parts, separators);
+  assert.equal(
+    select({ index: 0, text: '张三' }, { index: 1, text: 'Status' }),
+    '张三 Status',
+    'fragments of a row are no longer split onto separate lines'
+  );
+  assert.equal(select({ index: 1, text: 'Active' }, { index: 2, text: '截图' }), 'Active\n截图');
+  assert.equal(select({ index: 2, text: '截图' }, { index: 3, text: '识字' }), '截图识字');
+  assert.equal(select({ index: 1, text: 'Status: Active' }), 'Status: Active');
+  // a line left out between two selected parts still ends its row
+  assert.equal(select({ index: 0, text: 'A' }, { index: 2, text: 'B' }), 'A\nB');
+});
+
+test('lines the text layer cannot show hand their line break to the line before them', () => {
+  const shown = pinText.shownLines([
+    ocrLine('left', ' '),
+    ocrLine('  ', '\n'),
+    ocrLine('next', ' '),
+    ocrLine('flat', '\n', 0),
+    ocrLine('last', '')
+  ]);
+  assert.deepEqual(
+    plain(shown).map(({ text, separator }) => [text, separator]),
+    [
+      ['left', '\n'],
+      ['next', '\n'],
+      ['last', '']
+    ]
+  );
+  // nothing before a left-out first line to take its break
+  assert.deepEqual(plain(pinText.shownLines([ocrLine('', '\n'), ocrLine('only', '')])).length, 1);
 });

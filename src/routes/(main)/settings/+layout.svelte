@@ -10,7 +10,9 @@
   import { Extensions, GitHub } from '$lib/icons';
   import { m } from '$lib/paraglide/messages';
   import { deLocalizeHref, getLocale } from '$lib/paraglide/runtime';
+  import { PROVIDER_API_KEY_SETTINGS, resolveProviderConflicts } from '$lib/providers';
   import { settings as settingsStore } from '$lib/stores.svelte';
+  import { decrypt } from '$lib/utils';
   import { getName, getVersion } from '@tauri-apps/api/app';
   import { open, save } from '@tauri-apps/plugin-dialog';
   import { readTextFile, writeTextFile } from '@tauri-apps/plugin-fs';
@@ -151,8 +153,10 @@
     cleaned.denoPath = '';
     cleaned.pythonPath = '';
     delete cleaned.popupWindowSize;
-    // OCR languages are installed per Windows system
-    delete cleaned.ocrLanguage;
+    // OCR languages are installed per Windows system, and Apple Vision's options apply to macOS only
+    for (const key of ['ocrLanguage', 'ocrRecognitionLevel']) {
+      delete cleaned[key];
+    }
 
     for (const key of ['autoStart', 'accessibility']) {
       if (Object.hasOwn(currentSettings, key)) {
@@ -205,6 +209,22 @@
     }
 
     return cleaned;
+  }
+
+  /**
+   * Rename imported custom providers whose names are empty, repeated or taken by a built-in provider,
+   * moving prompts and history to the renamed provider when the built-in one has no API key.
+   *
+   * @param settings - imported settings, with API keys still encrypted as stored
+   * @returns settings ready to import
+   */
+  function cleanImportedProviders(settings: Settings): Settings {
+    const resolved = resolveProviderConflicts(settings, (provider) => {
+      const setting = PROVIDER_API_KEY_SETTINGS[provider];
+      const apiKey = setting ? settings[setting] : undefined;
+      return !setting || (typeof apiKey === 'string' && Boolean(decrypt(apiKey).trim()));
+    });
+    return { ...settings, ...resolved };
   }
 
   /**
@@ -337,7 +357,9 @@
   async function importConfig(config: Config) {
     try {
       const backup = Object.fromEntries(await settingsStore.entries<unknown>());
-      const settings = cleanImportedSettings(config.settings, config.osType, getOsType(), backup);
+      const settings = cleanImportedProviders(
+        cleanImportedSettings(config.settings, config.osType, getOsType(), backup)
+      );
       await replaceSettings(settings, backup);
     } catch (error) {
       console.error('Failed to import configuration:', error);

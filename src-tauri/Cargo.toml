@@ -1,6 +1,6 @@
 [package]
 name = "TextGO"
-version = "1.3.5"
+version = "1.5.1"
 description = "A customizable text selection popup tool"
 authors = ["Xylitol <jam.xylitol@gmail.com>"]
 license = "GPL-3.0-or-later"
@@ -37,6 +37,20 @@ opt-level = 3
 [profile.dev.package.ndarray]
 opt-level = 3
 [profile.dev.package.imageproc]
+opt-level = 3
+
+# captures are encoded as PNG before they are pinned, which takes up to seconds without optimization
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.simd-adler32]
 opt-level = 3
 
 [lib]
@@ -94,7 +108,7 @@ png = "0.18.1"
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSEvent", "NSFilePromiseReceiver", "NSPasteboard", "NSPasteboardItem", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSEvent", "NSFilePromiseReceiver", "NSGraphics", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "std",
   "NSArray",

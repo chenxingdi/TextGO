@@ -29,7 +29,8 @@ struct PinState {
 
 static PIN_STATE: Mutex<Option<PinState>> = Mutex::new(None);
 
-/// Move the pin window to a position in window placement coordinates.
+/// Move the pin window so that the image it shows starts at a position in window placement
+/// coordinates.
 fn place_pin_window(app: &AppHandle, x: i32, y: i32) -> Result<(), AppError> {
     let window = app
         .get_webview_window(PIN_WINDOW)
@@ -38,7 +39,16 @@ fn place_pin_window(app: &AppHandle, x: i32, y: i32) -> Result<(), AppError> {
     window.set_position(tauri::LogicalPosition::new(x as f64, y as f64))?;
     // physical pixels are global on Windows; logical ones depend on the window's current monitor
     #[cfg(not(target_os = "macos"))]
-    window.set_position(tauri::PhysicalPosition::new(x, y))?;
+    {
+        // Windows places the outer edge, and a borderless window with a shadow keeps an invisible
+        // resize border around its content, as thick as the scale of its current monitor asks for
+        let outer = window.outer_position()?;
+        let inner = window.inner_position()?;
+        window.set_position(tauri::PhysicalPosition::new(
+            x - (inner.x - outer.x),
+            y - (inner.y - outer.y),
+        ))?;
+    }
     Ok(())
 }
 
@@ -87,6 +97,8 @@ pub fn show_pin(
         place_pin_window(app, region.x, region.y)?;
         window.set_size(tauri::PhysicalSize::new(region.width, region.height))?;
         window.show()?;
+        // the border above was measured before the window took on the scale of a new monitor
+        place_pin_window(app, region.x, region.y)?;
         window.set_always_on_top(false)?;
         window.set_always_on_top(true)?;
         window.set_focus()?;
@@ -288,11 +300,13 @@ pub fn get_pin_position(app: AppHandle) -> Result<PinPosition, AppError> {
         let _ = &app;
         1.0
     };
+    // WebView2 also scales CSS pixels by the text size from the accessibility settings
     #[cfg(not(target_os = "macos"))]
     let scale = app
         .get_webview_window(PIN_WINDOW)
         .ok_or("Pin window not found")?
-        .scale_factor()?;
+        .scale_factor()?
+        * crate::platform::get_text_scale_factor();
     Ok(PinPosition {
         x: frame.x as f64,
         y: frame.y as f64,

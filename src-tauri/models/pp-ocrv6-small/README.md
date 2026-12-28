@@ -3,8 +3,8 @@
 Text detection and recognition models used by the built-in PaddleOCR engine for screenshot OCR.
 They are embedded into the backend binary at compile time.
 
-| File                  | Source                                                                                                                              |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| File                  | Source                                                                                                                                  |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `det.onnx`, `det.yml` | [PaddlePaddle/PP-OCRv6_small_det_onnx](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx) (`inference.onnx`, `inference.yml`) |
 | `rec.onnx`, `rec.yml` | [PaddlePaddle/PP-OCRv6_small_rec_onnx](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx) (`inference.onnx`, `inference.yml`) |
 

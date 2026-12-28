@@ -8,8 +8,9 @@
   import { fade } from 'svelte/transition';
 
   // OCR result for a capture, sent by the main window; quiet mode shortcuts add a notice of what
-  // was done with the text, shown until the main window closes the pin
-  type OcrNotice = 'copied' | 'empty';
+  // was done with the text, shown until the main window closes the pin, and the first reading by
+  // the built-in engine in place of an unavailable system engine says so for a few seconds
+  type OcrNotice = 'copied' | 'empty' | 'fallback';
   type OcrPayload = {
     captureId: number;
     recognizing?: boolean;
@@ -32,6 +33,8 @@
   // capture currently shown and its image
   let captureId: number | null = $state(null);
   let imageUrl = $state('');
+  // the shown image as captured, copied as it is while nothing is drawn on it
+  let imageFile: Blob | null = null;
   let naturalWidth = $state(0);
   let naturalHeight = $state(0);
 
@@ -57,6 +60,8 @@
   // replaced rather than mutated, so long brush strokes are not deeply proxied
   let shapes: Shape[] = $state.raw([]);
   let drawing: Shape | null = $state.raw(null);
+  // annotations taken back by undo, most recent last; drawing a new one clears them
+  let undone: Shape[] = [];
 
   const textVisible = $derived(status === 'done' && naturalWidth > 0 && (tool === null || textPreview));
 
@@ -64,10 +69,20 @@
   let copied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // notice sent with the result of a quiet mode shortcut
+  // how long the notice that the built-in engine stood in for the system one stays
+  const FALLBACK_NOTICE_MS = 5000;
+
+  // notice sent with an OCR result
   let notice: OcrNotice | null = $state(null);
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   const badge = $derived(
-    notice === 'empty' ? m.ocr_no_text() : notice === 'copied' || copied ? m.ocr_text_copied() : ''
+    notice === 'empty'
+      ? m.ocr_no_text()
+      : notice === 'fallback'
+        ? m.ocr_fallback_notice()
+        : notice === 'copied' || copied
+          ? m.ocr_text_copied()
+          : ''
   );
 
   // result that arrived before the capture it belongs to was shown
@@ -75,6 +90,9 @@
 
   // text layer element holding one element per line
   let textLayer: HTMLDivElement | null = $state(null);
+
+  // selected text the toolbar last heard of
+  let reportedSelection = '';
 
   // shown image, drawn again with its annotations when the image is copied
   let imageElement: HTMLImageElement | null = $state(null);
@@ -277,6 +295,48 @@
   });
 
   /**
+   * Leave out lines without text or size, which the text layer cannot show.
+   *
+   * A left-out line that ended a row passes its line break to the line before it, so copied
+   * selections still break where the recognized text does.
+   *
+   * @param recognized - lines in reading order
+   * @returns lines to show
+   */
+  function shownLines(recognized: OcrLine[]): OcrLine[] {
+    const shown: OcrLine[] = [];
+    for (const line of recognized) {
+      if (line.text.trim() && line.width > 0 && line.height > 0) {
+        shown.push(line);
+      } else if (shown.length > 0 && line.separator.includes('\n')) {
+        shown[shown.length - 1] = { ...shown[shown.length - 1], separator: line.separator };
+      }
+    }
+    return shown;
+  }
+
+  /**
+   * Join the selected parts of recognized lines the way the recognized text joins the lines.
+   *
+   * @param parts - selected text of each line, in reading order, with the line's index
+   * @param separators - what follows each line in the recognized text
+   * @returns selected text
+   */
+  function joinSelectedLines(parts: { index: number; text: string }[], separators: string[]): string {
+    return parts
+      .map(({ index, text }, i) => {
+        const next = parts[i + 1];
+        if (!next) {
+          return text;
+        }
+        // a line skipped between two parts may still have ended a row
+        const between = separators.slice(index, next.index);
+        return text + (between.filter((separator) => separator.includes('\n')).pop() ?? between[0] ?? '\n');
+      })
+      .join('');
+  }
+
+  /**
    * Apply an OCR result if it belongs to the shown capture.
    *
    * @param payload - result sent by the main window
@@ -286,7 +346,7 @@
     if (payload.captureId !== captureId) {
       return false;
     }
-    notice = payload.notice ?? null;
+    showNotice(payload.notice ?? null);
     if (payload.recognizing) {
       status = 'recognizing';
       return true;
@@ -296,7 +356,7 @@
       return true;
     }
     text = payload.text ?? '';
-    lines = (payload.lines ?? []).filter((line) => line.text.trim() && line.width > 0 && line.height > 0);
+    lines = shownLines(payload.lines ?? []);
     status = text.trim() ? 'done' : 'empty';
     return true;
   }
@@ -323,9 +383,29 @@
         return;
       }
       const bytes = response instanceof ArrayBuffer ? response : new Uint8Array(response);
-      imageUrl = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
+      imageFile = new Blob([bytes], { type: 'image/png' });
+      imageUrl = URL.createObjectURL(imageFile);
     } catch (error) {
       console.error(`Failed to load captured image: ${error}`);
+    }
+  }
+
+  /**
+   * Show the notice sent with a result, removing the one about the fallback engine after a while.
+   *
+   * @param next - notice to show, or null for none
+   */
+  function showNotice(next: OcrNotice | null) {
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+    notice = next;
+    if (next === 'fallback') {
+      noticeTimer = setTimeout(() => {
+        noticeTimer = null;
+        notice = null;
+      }, FALLBACK_NOTICE_MS);
     }
   }
 
@@ -337,6 +417,7 @@
       URL.revokeObjectURL(imageUrl);
     }
     captureId = null;
+    imageFile = null;
     imageUrl = '';
     naturalWidth = 0;
     naturalHeight = 0;
@@ -347,9 +428,11 @@
     textPreview = false;
     shapes = [];
     drawing = null;
+    undone = [];
     copied = false;
-    notice = null;
+    showNotice(null);
     window.getSelection()?.removeAllRanges();
+    reportedSelection = '';
   }
 
   /**
@@ -364,7 +447,7 @@
   }
 
   /**
-   * Get the selected part of the recognized text, keeping one row per line.
+   * Get the selected part of the recognized text, joined the way the whole text is.
    *
    * @returns selected text, or an empty string when nothing in the text layer is selected
    */
@@ -374,7 +457,7 @@
       return '';
     }
     const range = selection.getRangeAt(0);
-    const parts: string[] = [];
+    const parts: { index: number; text: string }[] = [];
     for (const element of textLayer.querySelectorAll<HTMLElement>('[data-ocr-line]')) {
       if (!range.intersectsNode(element)) {
         continue;
@@ -389,10 +472,27 @@
       }
       const value = part.toString();
       if (value) {
-        parts.push(value);
+        parts.push({ index: Number(element.dataset.ocrLine), text: value });
       }
     }
-    return parts.join('\n');
+    return joinSelectedLines(
+      parts,
+      lines.map((line) => line.separator)
+    );
+  }
+
+  /**
+   * Tell the toolbar which part of the recognized text is selected, for its actions to use.
+   */
+  function reportSelection() {
+    const value = selectedText();
+    if (captureId === null || value === reportedSelection) {
+      return;
+    }
+    reportedSelection = value;
+    emitTo('toolbar', 'pin-selection', { captureId, text: value }).catch((error) =>
+      console.error(`Failed to report selected text: ${error}`)
+    );
   }
 
   /**
@@ -416,11 +516,17 @@
   }
 
   /**
-   * Draw the capture with its annotations at the image's own resolution.
+   * Get the capture with its annotations at the image's own resolution.
+   *
+   * Without annotations it is the captured image itself: drawing it again takes about a second
+   * for a 5K display and turns wide-gamut colors into sRGB.
    *
    * @returns PNG bytes
    */
   async function renderImage(): Promise<ArrayBuffer> {
+    if (shapes.length === 0 && imageFile) {
+      return imageFile.arrayBuffer();
+    }
     if (!imageElement || !naturalWidth || !naturalHeight || !viewWidth || !viewHeight) {
       throw new Error('The captured image is not loaded');
     }
@@ -517,8 +623,26 @@
     }
   }
 
+  /**
+   * Annotation history command of a key press: Cmd/Ctrl+Z undoes, Cmd/Ctrl+Shift+Z and Ctrl+Y redo.
+   *
+   * @param event - key press
+   * @returns the command, or null for any other key
+   */
+  function historyCommand(event: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ctrlKey' | 'shiftKey'>) {
+    if (!event.metaKey && !event.ctrlKey) {
+      return null;
+    }
+    const key = event.key.toLowerCase();
+    if (key === 'z') {
+      return event.shiftKey ? 'redo' : 'undo';
+    }
+    return key === 'y' && event.ctrlKey && !event.shiftKey ? 'redo' : null;
+  }
+
   function handleKeyDown(event: KeyboardEvent) {
     const modifier = event.metaKey || event.ctrlKey;
+    const history = historyCommand(event);
     if (event.key === 'Escape') {
       event.preventDefault();
       const selection = window.getSelection();
@@ -531,9 +655,13 @@
     } else if (modifier && event.key.toLowerCase() === 'c') {
       event.preventDefault();
       copy();
-    } else if (modifier && event.key.toLowerCase() === 'z') {
+    } else if (history) {
       event.preventDefault();
-      undo();
+      if (history === 'undo') {
+        undo();
+      } else {
+        redo();
+      }
     } else if (modifier && event.key.toLowerCase() === 'a' && textLayer && textVisible) {
       // select the recognized text only, not the buttons
       event.preventDefault();
@@ -562,7 +690,19 @@
    */
   function undo() {
     if (shapes.length > 0) {
+      undone = [...undone, shapes[shapes.length - 1]];
       shapes = shapes.slice(0, -1);
+      reportAnnotations();
+    }
+  }
+
+  /**
+   * Bring back the latest annotation removed by undo.
+   */
+  function redo() {
+    if (undone.length > 0) {
+      shapes = [...shapes, undone[undone.length - 1]];
+      undone = undone.slice(0, -1);
       reportAnnotations();
     }
   }
@@ -707,6 +847,7 @@
     if (drawing) {
       if (isVisibleShape(drawing)) {
         shapes = [...shapes, drawing];
+        undone = [];
         reportAnnotations();
       }
       drawing = null;
@@ -817,6 +958,7 @@
 </script>
 
 <svelte:window onkeydown={handleKeyDown} />
+<svelte:document onselectionchange={reportSelection} />
 
 <svelte:head>
   <style>
@@ -830,7 +972,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="group fixed inset-0 overflow-hidden outline-1 -outline-offset-1 outline-capture/70 select-none"
+  class="group fixed inset-0 overflow-hidden select-none"
   class:cursor-move={!tool}
   class:cursor-crosshair={!!tool}
   bind:clientWidth={viewWidth}
@@ -927,7 +1069,7 @@
         {@const height = line.height * scaleY}
         {@const colors = lineColors[index]}
         <div
-          data-ocr-line
+          data-ocr-line={index}
           class={[
             'absolute flex cursor-text items-center overflow-visible rounded-[2px] select-text',
             !colors && 'bg-base-100/90 text-base-content'
@@ -948,6 +1090,11 @@
     </div>
   {/if}
 
+  <!-- the capture covers the very spot it was taken from, so only this border tells it from the screen,
+       with a light line inside for blue content; an element of its own because the image would cover an
+       outline or border of the container -->
+  <div class="pointer-events-none absolute inset-0 border-[1px] border-capture inset-ring inset-ring-white/70"></div>
+
   <!-- controls appear while hovering the capture -->
   <div
     class="absolute top-1 right-1 flex gap-1 opacity-0 transition-opacity group-hover:opacity-100"
@@ -965,7 +1112,7 @@
     </button>
   </div>
 
-  <!-- recognition status is shown in the docked toolbar, or by a notice in quiet mode -->
+  <!-- recognition status is shown in the docked toolbar; quiet mode and the fallback engine add a notice -->
   {#if badge && viewWidth >= 64 && viewHeight >= 24}
     <div
       class="pointer-events-none absolute bottom-1 left-1 max-w-[calc(100%-0.5rem)] truncate rounded-sm bg-black/70 px-1.5 py-0.5 text-xs text-white"

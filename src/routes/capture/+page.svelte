@@ -62,7 +62,7 @@
     }
     submitting = true;
     try {
-      await invoke('finish_capture', { ...selection });
+      await invoke('finish_capture', { ...selection, pixelRatio: window.devicePixelRatio });
     } catch (error) {
       console.error(`Failed to capture region: ${error}`);
     } finally {
@@ -104,6 +104,10 @@
   }
 
   function handlePointerMove(event: PointerEvent) {
+    // the released selection stays as it was while it is being pinned
+    if (submitting) {
+      return;
+    }
     current = clampedPoint(event);
   }
 
@@ -149,21 +153,21 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="fixed inset-0 cursor-crosshair select-none"
+  class={['fixed inset-0 select-none', submitting ? 'cursor-default' : 'cursor-crosshair']}
   onpointerdown={handlePointerDown}
   onpointermove={handlePointerMove}
   onpointerup={handlePointerUp}
   oncontextmenu={(event) => event.preventDefault()}
 >
   {#if rect}
-    <!-- the selected area stays clear while everything else is dimmed -->
+    <!-- the selected area stays clear while everything else is dimmed; the frame looks like the pin's -->
     <div
-      class="pointer-events-none absolute outline-2 outline-capture"
+      class="pointer-events-none absolute outline-1 outline-offset-1 outline-capture"
       style:left="{rect.x}px"
       style:top="{rect.y}px"
       style:width="{rect.width}px"
       style:height="{rect.height}px"
-      style:box-shadow="0 0 0 100vmax rgb(0 0 0 / 35%)"
+      style:box-shadow="0 0 0 1px rgb(255 255 255 / 70%), 0 0 0 100vmax rgb(0 0 0 / 35%)"
     ></div>
     <div
       class="pointer-events-none absolute rounded-sm bg-black/70 px-1.5 py-0.5 font-mono text-xs text-white"

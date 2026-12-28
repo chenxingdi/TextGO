@@ -18,7 +18,8 @@
     DEFAULT_ACTIONS,
     execute,
     GENERAL_ACTIONS,
-    PROCESS_ACTIONS
+    PROCESS_ACTIONS,
+    showFailure
   } from '$lib/executor';
   import { CaptureIcon } from '$lib/icons';
   import { m } from '$lib/paraglide/messages';
@@ -39,7 +40,7 @@
     toolbarPosition,
     toolbarSize
   } from '$lib/stores.svelte';
-  import type { AnnotationTool, Rule, WindowPlacement } from '$lib/types';
+  import type { ActionFailure, AnnotationTool, OcrEngine, Rule, WindowPlacement } from '$lib/types';
   import { invoke } from '@tauri-apps/api/core';
   import { LogicalPosition, LogicalSize } from '@tauri-apps/api/dpi';
   import { emitTo, listen } from '@tauri-apps/api/event';
@@ -50,6 +51,7 @@
   import { memoize } from 'es-toolkit/function';
   import type { IconComponentProps } from 'phosphor-svelte';
   import ArrowLeftIcon from 'phosphor-svelte/lib/ArrowLeftIcon';
+  import ArrowsClockwiseIcon from 'phosphor-svelte/lib/ArrowsClockwiseIcon';
   import CodeIcon from 'phosphor-svelte/lib/CodeIcon';
   import DotsThreeVerticalIcon from 'phosphor-svelte/lib/DotsThreeVerticalIcon';
   import LineVerticalIcon from 'phosphor-svelte/lib/LineVerticalIcon';
@@ -91,11 +93,13 @@
   // whether the toolbar is docked below a pinned screenshot OCR capture
   let docked = $state(false);
 
-  // pinned screenshot this toolbar belongs to and its recognition state
+  // pinned screenshot this toolbar belongs to and its recognition state; after an empty or failed
+  // reading, the main window may offer an engine that has not read it yet
   type CaptureState = {
     captureId: number;
     status: 'idle' | 'recognizing' | 'done' | 'empty' | 'error';
     error: string;
+    alternative: OcrEngine | null;
   };
   let capture: CaptureState | null = $state(null);
 
@@ -104,6 +108,9 @@
 
   // number of annotations drawn on the pin, for the undo button
   let annotationCount = $state(0);
+
+  // part of the recognized text selected on the pin, which actions use instead of all of it
+  let pinSelection = '';
 
   // toolbar auto-hide state
   let autoHideReady = $state(false);
@@ -174,6 +181,11 @@
       ? Math.min(TOOLBAR_ANIMATION_DURATION.max, Math.max(TOOLBAR_ANIMATION_DURATION.min, Math.trunc(value)))
       : TOOLBAR_ANIMATION_DURATION.default;
   });
+
+  // a docked toolbar lies on the content it was captured from, often in the same colors, so it is
+  // opaque with a stronger edge than usual; `border` would force the theme's fainter border color
+  const dockedPanelClass =
+    'overflow-hidden border-[1px] border-base-content/30 bg-base-200 shadow-[0_1px_3px_rgb(0_0_0/0.35)]';
 
   /**
    * Play the configured toolbar appearance animation.
@@ -357,6 +369,7 @@
     capture = null;
     tool = null;
     annotationCount = 0;
+    pinSelection = '';
 
     if (!data || !data.rules || !Array.isArray(data.rules)) {
       return false;
@@ -367,7 +380,8 @@
       capture = {
         captureId: data.capture.captureId,
         status: data.capture.recognize ? 'recognizing' : 'idle',
-        error: ''
+        error: '',
+        alternative: null
       };
       actions = [];
       selection = '';
@@ -609,15 +623,52 @@
     }
     await selectTool(null);
     if (capture.status === 'idle' || capture.status === 'error') {
-      capture.status = 'recognizing';
-      capture.error = '';
-      await resizeToolbar(false, true);
-      try {
-        await emitTo('main', 'ocr-recognize', { captureId: capture.captureId });
-      } catch (error) {
-        console.error(`Failed to request recognition: ${error}`);
-      }
+      await requestRecognition();
     }
+  }
+
+  /**
+   * Read the capture again with the engine the main window offered after an empty or failed reading.
+   */
+  async function handleAlternativeButton() {
+    if (!capture?.alternative) {
+      return;
+    }
+    await selectTool(null);
+    await requestRecognition(capture.alternative);
+  }
+
+  /**
+   * Ask the main window to recognize the capture, showing progress meanwhile.
+   *
+   * @param engine - engine to read it with; the one chosen in settings by default
+   */
+  async function requestRecognition(engine?: OcrEngine) {
+    if (!capture) {
+      return;
+    }
+    capture.status = 'recognizing';
+    capture.error = '';
+    capture.alternative = null;
+    await resizeToolbar(false, true);
+    try {
+      await emitTo('main', 'ocr-recognize', { captureId: capture.captureId, engine });
+    } catch (error) {
+      console.error(`Failed to request recognition: ${error}`);
+    }
+  }
+
+  /**
+   * Name an OCR engine as the settings do on this system.
+   *
+   * @param engine - OCR engine
+   * @returns engine name
+   */
+  function engineName(engine: OcrEngine): string {
+    if (engine === 'paddle_builtin') {
+      return m.ocr_engine_paddle();
+    }
+    return osType === 'macos' ? m.ocr_engine_vision() : m.ocr_engine_windows();
   }
 
   /**
@@ -907,15 +958,21 @@
    */
   async function executeAction(action: Action) {
     const requestId = selectionRequestId;
-    const selectedText = selection;
     // the pinned screenshot this action was chosen for
     const pinnedCapture = docked ? (capture?.captureId ?? null) : null;
+    const partial = pinnedCapture !== null && pinSelection.trim() !== '';
+    const selectedText = partial ? pinSelection : selection;
+    const rule: Rule = { ...action.rule };
     // recognized text is not selected in any application, so a replacement would be pasted
     // wherever the focus happens to be and lost; show it in a popup instead
-    const rule: Rule =
-      pinnedCapture !== null && action.rule.outputMode === 'replace'
-        ? { ...action.rule, outputMode: 'popup' }
-        : action.rule;
+    if (pinnedCapture !== null && rule.outputMode === 'replace') {
+      rule.outputMode = 'popup';
+    }
+    // previews were rendered for all of the text, so run the action again for a part of it
+    if (partial) {
+      rule.preview = false;
+    }
+    let onFailure: ((failure: ActionFailure) => Promise<void>) | undefined;
     try {
       const isCurrent = createExecutionGuard();
       autoHideReady = false;
@@ -938,9 +995,12 @@
         if (!result.closed || !isCurrent() || requestId !== selectionRequestId) {
           return;
         }
+        // the recognized text is gone with its pin, so a failure shows it again with the reason
+        onFailure = (failure) => showFailure(rule, selectedText, failure, placement);
         // scripts may type, which would reach whatever application is in front
         if (!result.focusRestored && rule.action.startsWith(SCRIPT_MARK)) {
           console.warn(`Skipped ${rule.action}: the source application could not be focused`);
+          await onFailure({ kind: 'unfocused' });
           return;
         }
       }
@@ -968,10 +1028,11 @@
         }
       } else {
         // execute the action normally
-        await execute(rule, selectedText, placement, () => isCurrent() && requestId === selectionRequestId);
+        await execute(rule, selectedText, placement, () => isCurrent() && requestId === selectionRequestId, onFailure);
       }
     } catch (error) {
       console.error(`Failed to execute action: ${error}`);
+      await onFailure?.({ kind: 'failed', detail: String(error) });
     }
   }
 
@@ -1035,32 +1096,43 @@
       rules?: Rule[];
       selection?: string;
       error?: string;
+      alternative?: OcrEngine | null;
     }>('capture-ocr', async (event) => {
-      const { captureId, status, rules, selection: text, error } = event.payload;
+      const { captureId, status, rules, selection: text, error, alternative } = event.payload;
       if (!capture || capture.captureId !== captureId) {
         return;
       }
+      // a replayed result for a capture that already shows its actions changes nothing
+      if (status === 'done' && capture.status === 'done') {
+        return;
+      }
+      capture.status = status;
+      capture.error = error ?? '';
+      capture.alternative = alternative ?? null;
       if (status === 'done') {
-        // a replayed result for a capture that already shows its actions changes nothing
-        if (capture.status === 'done') {
-          return;
-        }
         const requestId = selectionRequestId;
-        const loaded = await loadActions(rules ?? [], text ?? '');
+        // previews can be slow, so the text can be copied before the actions join it
+        selection = text ?? '';
+        const [loaded] = await Promise.all([
+          loadActions(rules ?? [], selection),
+          rules?.some((rule) => rule.preview) && resizeToolbar(false, true)
+        ]);
         // another capture or selection may have taken the toolbar during the previews
         if (requestId !== selectionRequestId || capture?.captureId !== captureId) {
           return;
         }
         actions = loaded.actions;
-        selection = loaded.selection;
       }
-      capture.status = status;
-      capture.error = error ?? '';
       await resizeToolbar(false, true);
     });
     const unlistenAnnotations = listen<{ captureId: number; count: number }>('pin-annotations', (event) => {
       if (capture?.captureId === event.payload.captureId) {
         annotationCount = event.payload.count;
+      }
+    });
+    const unlistenSelection = listen<{ captureId: number; text: string }>('pin-selection', (event) => {
+      if (capture?.captureId === event.payload.captureId) {
+        pinSelection = event.payload.text;
       }
     });
 
@@ -1082,6 +1154,7 @@
       unlistenWindowHide.then((fn) => fn());
       unlistenCaptureOcr.then((fn) => fn());
       unlistenAnnotations.then((fn) => fn());
+      unlistenSelection.then((fn) => fn());
       unlistenMouseExited.then((fn) => fn());
       unlistenMouseEntered.then((fn) => fn());
     };
@@ -1094,8 +1167,15 @@
   onpointerleave={() => (pointerInside = false)}
 >
   {#if initialized && menuMode && actions.length > 0}
-    <div class="w-fit overflow-hidden border shadow-sm" style:border-radius={cornerRadiusStyle} in:appear={{ y: -6 }}>
-      <div class="w-52 bg-base-200/95 py-1 backdrop-blur-sm macos:px-1 windows:px-1" bind:this={container}>
+    <div
+      class={['w-fit', capture ? dockedPanelClass : 'overflow-hidden border shadow-sm']}
+      style:border-radius={cornerRadiusStyle}
+      in:appear={{ y: -6 }}
+    >
+      <div
+        class={['w-52 py-1 macos:px-1 windows:px-1', !capture && 'bg-base-200/95 backdrop-blur-sm']}
+        bind:this={container}
+      >
         {#if capture}
           <!-- a docked toolbar never hides on its own, so the menu needs a way back to the tools -->
           <button
@@ -1133,8 +1213,8 @@
     <!-- pinned screenshot: annotation tools, then OCR and the actions matched to its text;
          the selected tool's options get their own panel below, so the tool row keeps its size -->
     <div class="flex w-max flex-col items-start gap-1.5" bind:this={container} in:appear={{ y: -10 }}>
-      <div class="overflow-hidden border shadow-sm" style:border-radius={cornerRadiusStyle} bind:this={dockedRow}>
-        <div class="flex h-8 w-max" style:background-color={toolbarBackgroundStyle}>
+      <div class={dockedPanelClass} style:border-radius={cornerRadiusStyle} bind:this={dockedRow}>
+        <div class="flex h-8 w-max">
           <!-- the handle moves the pinned screenshot, and the docked toolbar with it -->
           <span
             class="flex shrink-0 cursor-grab items-center opacity-20 transition-opacity active:cursor-grabbing"
@@ -1176,6 +1256,9 @@
             onpointerleave={() => previewRecognizedText(false)}
           >
             {@render ocrButton(capture)}
+            {#if capture.alternative && (capture.status === 'empty' || capture.status === 'error')}
+              {@render alternativeButton(capture.alternative)}
+            {/if}
             {@render copyTextButton(capture)}
             {#each visibleActions as action (action.id)}
               {@render actionButton(action)}
@@ -1187,8 +1270,8 @@
         </div>
       </div>
       {#if tool}
-        <div class="overflow-hidden border shadow-sm" style:border-radius={cornerRadiusStyle}>
-          <div class="w-max" style:background-color={toolbarBackgroundStyle}>
+        <div class={dockedPanelClass} style:border-radius={cornerRadiusStyle}>
+          <div class="w-max">
             <AnnotationOptions
               bind:color={annotationColor.current}
               bind:width={annotationWidth.current}
@@ -1268,6 +1351,22 @@
     onclick={() => copyCapture('text')}
   >
     <CaptureIcon name="copy-text" class="size-4.5" />
+  </button>
+{/snippet}
+
+{#snippet alternativeButton(engine: OcrEngine)}
+  <button
+    class="flex shrink-0 cursor-pointer items-center gap-0.5 px-1.75 transition-colors"
+    class:hover:bg-btn-hover={hoverEnabled}
+    class:hover:text-primary={hoverEnabled}
+    style:background-image={actionBackgroundStyle}
+    title={m.ocr_try_engine({ engine: engineName(engine) })}
+    onclick={handleAlternativeButton}
+  >
+    <span class="flex size-4.5 shrink-0 items-center justify-center">
+      <ArrowsClockwiseIcon class="size-4.5" />
+    </span>
+    <span class="max-w-30 truncate text-xs font-[450]">{m.ocr_try_engine({ engine: engineName(engine) })}</span>
   </button>
 {/snippet}
 

@@ -1,6 +1,6 @@
-import { createExecutionGuard, execute } from '$lib/executor';
+import { createExecutionGuard, execute, onlyCopies, showFailure } from '$lib/executor';
 import { ocrAutoRecognize, shortcuts, toolbarPositionOffsetX, toolbarPositionOffsetY } from '$lib/stores.svelte';
-import type { OcrResult, Rule } from '$lib/types';
+import type { ActionFailure, OcrEngine, OcrResult, Rule } from '$lib/types';
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -9,6 +9,15 @@ import { isMouseShortcut } from './helpers';
 
 // how long the pin of a quiet mode screenshot shows what was done with its text before closing
 const QUIET_NOTICE_MS = 1000;
+
+// engines a screenshot can be read with, offered in turn when one finds no text or fails
+const OCR_ENGINES: OcrEngine[] = ['system', 'paddle_builtin'];
+
+/**
+ * Pinned screenshot waiting for recognition, the shortcut that took it, and the engines that have
+ * read it.
+ */
+type PinnedCapture = { shortcut: string; appId: string; captureId: number; tried: OcrEngine[] };
 
 /**
  * Update case ID in rules with given prefix.
@@ -103,9 +112,9 @@ export class Manager {
           this.supersedeGestures();
           await this.handleCaptureEvent(payload.shortcut, payload.appId ?? '', payload.captureId);
         });
-        // listen for the toolbar OCR button
-        await listen<{ captureId: number }>('ocr-recognize', async (event) => {
-          await this.recognizeCapture(event.payload.captureId);
+        // listen for the toolbar OCR button, which may ask for another engine
+        await listen<{ captureId: number; engine?: OcrEngine }>('ocr-recognize', async (event) => {
+          await this.recognizeCapture(event.payload.captureId, event.payload.engine);
         });
         // a toolbar that was set up late asks again for the status it may have missed
         await listen<{ captureId: number }>('capture-status-request', async (event) => {
@@ -157,7 +166,7 @@ export class Manager {
    * @param captureId - pinned capture
    */
   private async handleCaptureEvent(shortcut: string, appId: string, captureId: number): Promise<void> {
-    this.capture = { shortcut, appId, captureId };
+    this.capture = { shortcut, appId, captureId, tried: [] };
     try {
       await Promise.all([shortcuts.ready, ocrAutoRecognize.ready]);
       if (this.capture?.captureId !== captureId) {
@@ -193,7 +202,8 @@ export class Manager {
    *
    * The first matching rule runs on the text; without one, the text is copied. The pin only shows
    * progress and a short notice before it closes. If recognition fails, the docked toolbar shows
-   * why and offers to try again.
+   * why and offers to try again. Text that could not be used is never lost: the popup shows it
+   * with the reason the action failed, and the docked toolbar offers it when it was not copied.
    *
    * @param captureId - pinned capture
    */
@@ -204,19 +214,19 @@ export class Manager {
     }
     this.recognizingCapture = captureId;
     const isCurrent = () => this.capture?.captureId === captureId;
+    let recognizedText: OcrResult | undefined;
     try {
       await this.sendToPin({ captureId, recognizing: true });
       let result: OcrResult;
       try {
-        // load OCR clients only when a region has been captured
-        const { recognizeCapture } = await import('$lib/ocr');
-        result = await recognizeCapture(captureId);
+        result = await this.read(capture);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         console.error(`Screenshot OCR failed: ${reason}`);
         if (isCurrent()) {
           // the toolbar asks for this status once it is shown
-          this.captureStatus = { captureId, status: 'error', error: reason };
+          const alternative = this.alternativeEngine(capture);
+          this.captureStatus = { captureId, status: 'error', error: reason, alternative };
           await this.sendToPin({ captureId, error: reason });
           await this.showCaptureToolbar(captureId, false);
         }
@@ -225,12 +235,14 @@ export class Manager {
       if (!isCurrent()) {
         return;
       }
+      const recognized = Date.now();
       const text = result.text;
       if (!text.trim()) {
         await this.sendToPin({ captureId, ...result, notice: 'empty' });
         this.closePinLater(captureId);
         return;
       }
+      recognizedText = result;
 
       const s = shortcuts.current[capture.shortcut];
       const rulesList =
@@ -240,29 +252,60 @@ export class Manager {
       if (!isCurrent()) {
         return;
       }
+      // follows the native capture timeline logged when recognition ended
+      console.debug(
+        `Capture ${captureId}: Quick Mode ${matched ? `runs ${matched.action}` : 'copies the text'} ${Date.now() - recognized} ms after recognition`
+      );
       if (matched) {
         // output of earlier shortcuts must not land after this one's
         const guard = createExecutionGuard();
-        // close the pin and give focus back to the source application before output
-        const { closed, focusRestored } = await invoke<{ closed: boolean; focusRestored: boolean }>('close_pin', {
-          captureId,
-          restoreFocus: true
-        });
-        if (!closed || !guard()) {
-          return;
-        }
-        // scripts may type, which would reach whatever application is in front
-        if (!focusRestored && matched.action.startsWith(SCRIPT_MARK)) {
-          console.warn(`Skipped ${matched.action}: the source application could not be focused`);
-          return;
-        }
         // recognized text is not selected in any application, so a replacement is shown in a popup
         const rule: Rule = {
           ...matched,
           preview: false,
           outputMode: matched.outputMode === 'replace' ? 'popup' : matched.outputMode
         };
-        await execute(rule, text, undefined, guard);
+        // the pin can stay to say that the result was copied only if nothing else needs the focus
+        const keepsPin = await onlyCopies(rule);
+        if (!isCurrent()) {
+          return;
+        }
+        if (!keepsPin) {
+          // close the pin and give focus back to the source application before output
+          const { closed, focusRestored } = await invoke<{ closed: boolean; focusRestored: boolean }>('close_pin', {
+            captureId,
+            restoreFocus: true
+          });
+          if (!closed || !guard()) {
+            return;
+          }
+          // scripts may type, which would reach whatever application is in front
+          if (!focusRestored && rule.action.startsWith(SCRIPT_MARK)) {
+            console.warn(`Skipped ${rule.action}: the source application could not be focused`);
+            await showFailure(rule, text, { kind: 'unfocused' });
+            return;
+          }
+        }
+        let failure = null as ActionFailure | null;
+        await execute(rule, text, undefined, guard, (reason) => {
+          failure = reason;
+        });
+        if (keepsPin) {
+          // the pin was closed or replaced meanwhile, so nobody is waiting for the outcome
+          if (!isCurrent()) {
+            return;
+          }
+          if (!failure) {
+            // a newer gesture may have discarded the result, which then must not be called copied
+            await this.sendToPin({ captureId, ...result, ...(guard() ? { notice: 'copied' } : {}) });
+            this.closePinLater(captureId);
+            return;
+          }
+          await invoke('close_pin', { captureId, restoreFocus: true });
+        }
+        if (failure) {
+          await showFailure(rule, text, failure);
+        }
         return;
       }
 
@@ -273,6 +316,12 @@ export class Manager {
       }
     } catch (error) {
       console.error(`Failed to recognize screenshot: ${error}`);
+      if (recognizedText && isCurrent()) {
+        // the text was not copied, so the pin shows it and the toolbar offers to copy it again
+        this.captureStatus = { captureId, status: 'done', rules: [], selection: recognizedText.text };
+        await this.sendToPin({ captureId, ...recognizedText });
+        await this.showCaptureToolbar(captureId, false);
+      }
     } finally {
       if (this.recognizingCapture === captureId) {
         this.recognizingCapture = null;
@@ -298,7 +347,40 @@ export class Manager {
   }
 
   // pinned capture waiting for recognition and the shortcut that took it
-  private capture: { shortcut: string; appId: string; captureId: number } | null = null;
+  private capture: PinnedCapture | null = null;
+
+  // whether the pin has told the user that the built-in engine stood in for the system one
+  private fallbackNoticed = false;
+
+  /**
+   * Recognize a pinned capture and remember which engines have read it.
+   *
+   * @param capture - pinned capture
+   * @param engine - engine to read it with; the one chosen in settings by default
+   * @returns recognized text and lines
+   */
+  private async read(capture: PinnedCapture, engine?: OcrEngine): Promise<OcrResult> {
+    // load OCR clients only when a region has been captured
+    const { recognizeCapture, selectedOcrEngine } = await import('$lib/ocr');
+    const used = engine ?? (await selectedOcrEngine());
+    capture.tried.push(used);
+    const result = await recognizeCapture(capture.captureId, used);
+    // the system engine is unavailable, so the built-in one read the capture instead
+    if (result.fallback) {
+      capture.tried.push('paddle_builtin');
+    }
+    return result;
+  }
+
+  /**
+   * Find an engine to offer after the capture was read without text or failed.
+   *
+   * @param capture - pinned capture
+   * @returns an engine that has not read the capture yet, or null
+   */
+  private alternativeEngine(capture: PinnedCapture): OcrEngine | null {
+    return OCR_ENGINES.find((engine) => !capture.tried.includes(engine)) ?? null;
+  }
 
   // capture currently being recognized
   private recognizingCapture: number | null = null;
@@ -339,11 +421,13 @@ export class Manager {
   /**
    * Recognize a pinned capture and match the shortcut rules against its text.
    *
-   * Lines go to the pin window; status and matched rules go to the docked toolbar.
+   * Lines go to the pin window; status and matched rules go to the docked toolbar. An empty or
+   * failed reading offers the toolbar an engine that has not read the capture yet.
    *
    * @param captureId - pinned capture to recognize
+   * @param engine - engine to read it with; the one chosen in settings by default
    */
-  private async recognizeCapture(captureId: number): Promise<void> {
+  private async recognizeCapture(captureId: number, engine?: OcrEngine): Promise<void> {
     const capture = this.capture;
     if (capture?.captureId !== captureId || this.recognizingCapture === captureId) {
       return;
@@ -365,15 +449,13 @@ export class Manager {
       await this.sendToPin({ captureId, recognizing: true });
       let result: OcrResult;
       try {
-        // load OCR clients only when a region has been captured
-        const { recognizeCapture } = await import('$lib/ocr');
-        result = await recognizeCapture(captureId);
+        result = await this.read(capture, engine);
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         console.error(`Screenshot OCR failed: ${reason}`);
         // a failure for a replaced screenshot must not displace the current one's cached result
         if (isCurrent()) {
-          await report({ status: 'error', error: reason });
+          await report({ status: 'error', error: reason, alternative: this.alternativeEngine(capture) });
           await this.sendToPin({ captureId, error: reason });
         }
         return;
@@ -381,11 +463,17 @@ export class Manager {
       if (!isCurrent()) {
         return;
       }
+      const recognized = Date.now();
+      // once per launch, the pin says that the built-in engine stood in for the system one
+      const notice = result.fallback && !this.fallbackNoticed ? 'fallback' : null;
+      if (notice) {
+        this.fallbackNoticed = true;
+      }
       // the pin ignores results for a capture it no longer shows
-      await this.sendToPin({ captureId, ...result });
+      await this.sendToPin({ captureId, ...result, ...(notice ? { notice } : {}) });
       const text = result.text;
       if (!text.trim()) {
-        await report({ status: 'empty' });
+        await report({ status: 'empty', alternative: this.alternativeEngine(capture) });
         return;
       }
 
@@ -397,6 +485,10 @@ export class Manager {
       const rules = rulesList.length > 0 ? await matchAll(text, rulesList, capture.appId) : [];
       if (isCurrent()) {
         await report({ status: 'done', rules, selection: text });
+        // follows the native capture timeline logged when recognition ended
+        console.debug(
+          `Capture ${captureId}: text and ${rules.length} matching actions sent ${Date.now() - recognized} ms after recognition`
+        );
       }
     } catch (error) {
       console.error(`Failed to recognize screenshot: ${error}`);

@@ -28,6 +28,7 @@ _TextGO is a cross-platform text processing tool that recognizes text types and 
 
 - **Multiple Triggers**: Trigger via hotkeys, double-click, drag-select, and more, with independent rules for each.
 - **Flexible Modes**: Choose instant execution or interactive toolbar mode based on your workflow.
+- **Screenshot OCR**: Capture a screen area, recognize its text locally, and process it like selected text.
 - **Customizable Appearance**: Use custom toolbar icons and customize light and dark themes separately.
 - **Ready to Use**: A rich set of built-in text types and processing actions, ready to use with minimal configuration.
 - **Highly Extensible**: Extend with regex, ML models, scripts, or local/cloud AI for recognition and processing.
@@ -42,12 +43,12 @@ An AI action can carry the text around the selection into the request, so the mo
 
 A fresh copy that contains the selection is the preferred source, even when the accessibility text pattern (Chrome, Word, and other apps) can also report a paragraph; the other sources are used when no copy is available.
 
-| Source                                      | Covers                                                                  |
-| ------------------------------------------- | ----------------------------------------------------------------------- |
+| Source                                      | Covers                                                                    |
+| ------------------------------------------- | ------------------------------------------------------------------------- |
 | A passage copied moments earlier            | All apps, including Chrome and Word, which also expose accessibility text |
-| Accessibility text pattern                  | Browsers, Word, VS Code, Electron apps when no copy is available        |
-| Reader text controls                        | Readers that publish one control per paragraph when no copy is available|
-| The open document named by the window title | PDF and EPUB readers when no copy is available                          |
+| Accessibility text pattern                  | Browsers, Word, VS Code, Electron apps when no copy is available          |
+| Reader text controls                        | Readers that publish one control per paragraph when no copy is available  |
+| The open document named by the window title | PDF and EPUB readers when no copy is available                            |
 
 The clipboard source works on a copy you made yourself: copy a passage, then select a part of it within the valid window (10, 30 or 60 seconds) and TextGO uses that copy as the surrounding text, ahead of any paragraph from the accessibility text pattern. The copy has to contain the selection and be longer than it, so a text copied on its own never pretends to be context. A selection shorter than a word - a single character of classical Chinese, for instance - is accepted as well, but only when the copy cannot point at the wrong place: either the whole copy fits into the returned window, or the selection occurs in it once. Text the application produces itself, such as an answer or a translation, is never used.
 
@@ -80,6 +81,24 @@ On macOS, TextGO needs the `Accessibility` permission to read selected text and 
 
 > [!TIP]
 > The system will automatically prompt for authorization when the app is used for the first time.
+
+### Screenshot OCR
+
+Use screenshot OCR for text that cannot be selected, such as text in images, videos, and scanned documents. Recognition runs locally with the system OCR engine or the built-in PaddleOCR.
+
+1. Click the TextGO icon in the macOS menu bar or Windows system tray, then select "Manage Shortcuts"
+2. Click "Register Shortcut", choose "Screenshot OCR", and record a keyboard shortcut
+3. Press the shortcut and drag to select a screen area
+
+Click the mode badge next to the shortcut to switch between two modes:
+
+- **Pin Mode** (default): Pins the capture on screen, where you can select its text, annotate it, or choose an action from the toolbar.
+- **Quick Mode**: Runs the first matching action right away, or copies the text when none matches.
+
+> [!IMPORTANT]
+> On macOS, screenshot OCR also needs the `Screen Recording` permission. Enable TextGO in "System Settings" > "Privacy & Security" > "Screen & System Audio Recording" ("Screen Recording" on macOS 14 and earlier), then restart the app.
+
+For more details, see the [Screenshot OCR guide](https://textgo.xylitol.top/guide/screenshot-ocr).
 
 ### Extensions
 

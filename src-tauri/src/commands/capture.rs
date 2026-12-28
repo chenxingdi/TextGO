@@ -1,4 +1,8 @@
+use super::ocr::{
+    saved_ocr_options, start_recognition, warm_up_ocr, OcrInput, OcrOptions, Recognition,
+};
 use super::pin::{dismiss_pin, is_current_pin, is_pin_open, pin_source_app_id, show_pin};
+use super::shortcut::has_ocr_shortcut;
 use super::tray::localized_message;
 use super::window::monitor_at;
 use crate::error::AppError;
@@ -6,9 +10,10 @@ use crate::input::lock_enigo;
 use crate::platform::{self, FocusTarget};
 use crate::SETTINGS_STORE;
 use enigo::Mouse;
+use image::RgbaImage;
 use log::{debug, error};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -43,6 +48,13 @@ static CAPTURE_PINNING: AtomicBool = AtomicBool::new(false);
 // A capture error and the screen recording alert share one native dialog at a time.
 static OCR_DIALOG: Semaphore = Semaphore::const_new(1);
 
+// startup has settled and the models for the saved OCR settings were loaded if a shortcut uses
+// them; until then, changed settings need no loading of their own
+static STARTUP_WARM_UP_DONE: AtomicBool = AtomicBool::new(false);
+
+// held while loading models for changed OCR settings, which are loaded one after another
+static OCR_PRELOAD: Mutex<()> = Mutex::new(());
+
 /// A screen region in the coordinate space used for window placement:
 /// logical points on macOS and physical pixels on Windows.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -76,14 +88,24 @@ pub(crate) struct ScreenImage {
     pub stride: usize,
     pub layout: PixelLayout,
     pub data: PixelData,
-    // image pixels per overlay CSS pixel
+    // image pixels per overlay CSS pixel; on Windows the monitor scale, until the overlay
+    // reports its own ratio with the selection
     pub scale: f64,
     // ICC profile of the color space the pixels are in, e.g. a Mac display's wide-gamut
     // profile; without one, viewers read the pixels as sRGB
     pub icc_profile: Option<Vec<u8>>,
+    // the display as macOS returned it, taken by the overlay to keep the screen still
+    #[cfg(target_os = "macos")]
+    pub display_image: Option<macos::DisplayImage>,
 }
 
 impl ScreenImage {
+    /// Copy a selection in overlay CSS pixels as an opaque RGBA image.
+    fn crop(&self, selection: (f64, f64, f64, f64)) -> Result<RgbaImage, AppError> {
+        let (width, height, rgba) = self.crop_rgba(selection);
+        RgbaImage::from_raw(width, height, rgba).ok_or_else(|| "Invalid captured image".into())
+    }
+
     /// Copy a selection in overlay CSS pixels as tightly packed opaque RGBA.
     fn crop_rgba(&self, (x, y, width, height): (f64, f64, f64, f64)) -> (u32, u32, Vec<u8>) {
         let to_pixel =
@@ -108,10 +130,45 @@ impl ScreenImage {
     }
 }
 
+/// When the stages of a capture finished, logged in one line with its recognition.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CaptureTimeline {
+    /// Captured image size in pixels.
+    pub size: (u32, u32),
+    /// Time from the shortcut to the screen grab, and to the overlay being shown (on macOS,
+    /// handed to the main thread to show).
+    pub grabbed: Duration,
+    pub overlay: Duration,
+    /// When the selection was released, and how long after it the PNG was ready and the pin
+    /// reported it had painted the image (`None` if it never did).
+    pub released: Instant,
+    pub encoded: Duration,
+    pub painted: Option<Duration>,
+}
+
+/// A pinned capture: its pixels, which OCR reads, the PNG the pin shows, and how it was taken.
+#[derive(Clone)]
+pub(crate) struct CapturedImage {
+    pub pixels: Arc<RgbaImage>,
+    pub png: Arc<Vec<u8>>,
+    pub timeline: CaptureTimeline,
+}
+
+/// The pinned capture, and the recognition started when its selection was released.
+struct Pinned {
+    id: u64,
+    image: CapturedImage,
+    // handed to the first request for the same engine and language; later ones run again
+    recognition: Option<Recognition>,
+}
+
 /// An OCR shortcut waiting for the user to select a region.
 struct CaptureSession {
     shortcut: String,
     app_id: String,
+    // time from the shortcut to the screen grab and to the overlay being shown
+    grabbed: Duration,
+    overlay: Duration,
     // physical position and scale factor of the monitor covered by the overlay
     monitor_position: PhysicalPosition<i32>,
     scale_factor: f64,
@@ -119,14 +176,31 @@ struct CaptureSession {
     focus: Option<FocusTarget>,
     // what the screen showed before the overlay appeared
     screen: ScreenImage,
-    // overlay size in CSS pixels
-    overlay_size: (f64, f64),
 }
 
 impl CaptureSession {
-    /// Keep a selection in overlay CSS pixels inside the overlay.
+    /// Convert selections with the pixel ratio the overlay reported.
+    ///
+    /// WebView2 multiplies the monitor scale by the text size from the accessibility settings,
+    /// and a page moved to another monitor may still be laid out at the scale of the last one,
+    /// so on Windows only the page knows how many pixels its CSS pixels cover.
+    fn set_pixel_ratio(&mut self, pixel_ratio: f64) {
+        if !pixel_ratio.is_finite() || pixel_ratio <= 0.0 {
+            return;
+        }
+        if (pixel_ratio - self.scale_factor).abs() > 0.01 {
+            debug!(
+                "Capture overlay has {pixel_ratio} pixels per CSS pixel on a monitor scaled {}",
+                self.scale_factor
+            );
+        }
+        self.screen.scale = pixel_ratio;
+    }
+
+    /// Keep a selection in overlay CSS pixels inside the overlay, which covers the whole screen.
     fn clamp(&self, (x, y, width, height): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
-        let (max_width, max_height) = self.overlay_size;
+        let max_width = self.screen.width as f64 / self.screen.scale;
+        let max_height = self.screen.height as f64 / self.screen.scale;
         let left = x.clamp(0.0, max_width);
         let top = y.clamp(0.0, max_height);
         let right = (x + width).clamp(left, max_width);
@@ -135,20 +209,27 @@ impl CaptureSession {
     }
 
     /// Convert a selection in overlay CSS pixels to the window placement region.
-    fn region(&self, x: f64, y: f64, width: f64, height: f64) -> CaptureRegion {
-        to_capture_region(
-            self.monitor_position,
-            self.scale_factor,
-            (x, y, width, height),
-        )
+    fn region(&self, selection: (f64, f64, f64, f64)) -> CaptureRegion {
+        let (x, y) = (
+            self.monitor_position.x as f64,
+            self.monitor_position.y as f64,
+        );
+        // macOS places windows in global logical points, which are CSS pixels, and Windows in
+        // physical virtual-screen pixels, which the screen image is made of
+        let (origin, scale) = if cfg!(target_os = "macos") {
+            ((x / self.scale_factor, y / self.scale_factor), 1.0)
+        } else {
+            ((x, y), self.screen.scale)
+        };
+        to_capture_region(origin, scale, selection)
     }
 }
 
 // active selection session (at most one at a time)
 static CAPTURE_SESSION: Mutex<Option<CaptureSession>> = Mutex::new(None);
 
-// PNG image of the pinned capture and its id, read by the pin window and the OCR engines
-static CAPTURED_IMAGE: Mutex<Option<(u64, Arc<Vec<u8>>)>> = Mutex::new(None);
+// the pinned capture, read by the pin window and the OCR engines
+static CAPTURED_IMAGE: Mutex<Option<Pinned>> = Mutex::new(None);
 
 // identifies captures so late OCR results never land on a newer pin
 static CAPTURE_ID: AtomicU64 = AtomicU64::new(0);
@@ -157,30 +238,20 @@ static CAPTURE_ID: AtomicU64 = AtomicU64::new(0);
 type PinReady = (u64, tokio::sync::oneshot::Sender<()>);
 static PIN_READY: Mutex<Option<PinReady>> = Mutex::new(None);
 
-/// Convert overlay coordinates to the coordinate space used for window placement.
+/// Convert overlay coordinates to the coordinate space used for window placement, given where
+/// the monitor starts in that space and how many of its units one CSS pixel covers.
 fn to_capture_region(
-    monitor_position: PhysicalPosition<i32>,
-    scale_factor: f64,
+    (origin_x, origin_y): (f64, f64),
+    scale: f64,
     (x, y, width, height): (f64, f64, f64, f64),
 ) -> CaptureRegion {
-    // macOS places windows in global logical points, Windows in physical virtual-screen pixels
-    let (origin_x, origin_y, scale) = if cfg!(target_os = "macos") {
-        (
-            monitor_position.x as f64 / scale_factor,
-            monitor_position.y as f64 / scale_factor,
-            1.0,
-        )
-    } else {
-        (
-            monitor_position.x as f64,
-            monitor_position.y as f64,
-            scale_factor,
-        )
-    };
-    let left = (origin_x + x.max(0.0) * scale).round();
-    let top = (origin_y + y.max(0.0) * scale).round();
-    let right = (origin_x + (x + width).max(0.0) * scale).round();
-    let bottom = (origin_y + (y + height).max(0.0) * scale).round();
+    // round within the monitor, as the crop does, so the pin has exactly the size of its image;
+    // halves would round the other way on a monitor at negative coordinates
+    let place = |origin: f64, value: f64| origin.round() + (value.max(0.0) * scale).round();
+    let left = place(origin_x, x);
+    let top = place(origin_y, y);
+    let right = place(origin_x, x + width);
+    let bottom = place(origin_y, y + height);
     CaptureRegion {
         x: left as i32,
         y: top as i32,
@@ -241,8 +312,9 @@ fn report_screen_recording_required(app: &AppHandle) {
         message,
         MessageDialogButtons::OkCancelCustom(open, cancel),
         |open| {
+            // asking first puts TextGO on the Screen Recording list, so there is a switch to turn on
             if open {
-                let _ = super::permission::open_screen_recording_settings();
+                let _ = super::permission::open_screen_recording();
             }
         },
     );
@@ -278,6 +350,7 @@ pub fn start_capture(
         return Ok(());
     }
 
+    let pressed = Instant::now();
     let window = app
         .get_webview_window(CAPTURE_WINDOW)
         .ok_or("Capture window not found")?;
@@ -330,7 +403,6 @@ pub fn start_capture(
 
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let started = Instant::now();
         if hid_window {
             // keep the closed pin and toolbar out of the screen grab
             tokio::time::sleep(Duration::from_millis(WINDOW_HIDE_DELAY_MS)).await;
@@ -341,7 +413,7 @@ pub fn start_capture(
         .await
         .map_err(|e| AppError::from(e.to_string()))
         .and_then(|result| result);
-        debug!("Screen grabbed for OCR in {:?}", started.elapsed());
+        let grabbed = pressed.elapsed();
 
         let mut current = match CAPTURE_SESSION.lock() {
             Ok(current) => current,
@@ -356,7 +428,8 @@ pub fn start_capture(
         if CAPTURE_GENERATION.load(Ordering::Relaxed) != generation {
             return;
         }
-        let screen = match screen {
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut screen = match screen {
             Ok(screen) => screen,
             Err(error) => {
                 drop(current);
@@ -366,20 +439,31 @@ pub fn start_capture(
             }
         };
 
+        #[cfg(target_os = "macos")]
+        let display_image = screen.display_image.take();
+
         *current = Some(CaptureSession {
             shortcut,
             app_id,
+            grabbed,
+            overlay: Duration::ZERO,
             monitor_position,
             scale_factor,
             focus,
             screen,
-            overlay_size: (
-                monitor_size.width as f64 / scale_factor,
-                monitor_size.height as f64 / scale_factor,
-            ),
         });
         // window calls only queue work for the main thread, so holding the lock is safe
-        let shown = show_capture_window(&app, monitor_position, monitor_size, scale_factor);
+        let shown = show_capture_window(
+            &app,
+            monitor_position,
+            monitor_size,
+            scale_factor,
+            #[cfg(target_os = "macos")]
+            display_image,
+        );
+        if let Some(session) = current.as_mut() {
+            session.overlay = pressed.elapsed();
+        }
         drop(current);
         if let Err(error) = shown {
             abort_capture(&app);
@@ -392,19 +476,61 @@ pub fn start_capture(
     Ok(())
 }
 
-/// Load the selected OCR engine's models in the background, e.g. while the user selects a region.
-pub fn warm_up_ocr_engine(app: &AppHandle) {
-    let store = app.store(SETTINGS_STORE).ok();
-    let setting = |key: &str| {
-        let value = store.as_ref()?.get(key)?;
-        value.as_str().map(str::to_string)
+/// Whether the main window recognizes a capture as soon as it is pinned: always for a Quick
+/// Mode shortcut, and with "Recognize on Capture" (on by default) for one in Pin Mode.
+fn recognizes_on_release(app: &AppHandle, shortcut: &str) -> bool {
+    let Ok(store) = app.store(SETTINGS_STORE) else {
+        return false;
     };
-    let engine = setting("ocrEngine").unwrap_or_else(|| "system".to_string());
-    let language = setting("ocrLanguage");
-    let model = setting("paddleModel");
+    recognizes_immediately(
+        store.get("shortcuts").as_ref(),
+        store.get("ocrAutoRecognize").as_ref(),
+        shortcut,
+    )
+}
+
+fn recognizes_immediately(
+    shortcuts: Option<&serde_json::Value>,
+    auto_recognize: Option<&serde_json::Value>,
+    shortcut: &str,
+) -> bool {
+    let quiet = shortcuts
+        .and_then(|groups| groups.get(shortcut))
+        .and_then(|group| group.get("mode"))
+        .and_then(serde_json::Value::as_str)
+        == Some("quiet");
+    quiet || auto_recognize.and_then(serde_json::Value::as_bool) != Some(false)
+}
+
+/// Load the selected OCR engine's models in the background, e.g. while the user selects a region.
+fn warm_up_ocr_engine(app: &AppHandle) {
+    let options = saved_ocr_options(app);
+    tauri::async_runtime::spawn_blocking(move || warm_up_ocr(&options));
+}
+
+/// Load the selected OCR engine's models once startup has settled, if a shortcut uses them.
+pub fn warm_up_ocr_after_startup(app: &AppHandle) {
+    STARTUP_WARM_UP_DONE.store(true, Ordering::Relaxed);
+    if has_ocr_shortcut(app) {
+        warm_up_ocr_engine(app);
+    }
+}
+
+/// Load the models for changed OCR settings, so the next capture does not wait for them.
+///
+/// Called by the main window after the settings are saved, and also when it first reads them.
+#[tauri::command]
+pub async fn preload_ocr_engine(app: AppHandle) -> Result<(), AppError> {
+    if !STARTUP_WARM_UP_DONE.load(Ordering::Relaxed) || !has_ocr_shortcut(&app) {
+        return Ok(());
+    }
     tauri::async_runtime::spawn_blocking(move || {
-        super::ocr::warm_up_ocr(&engine, language.as_deref(), model.as_deref())
-    });
+        let _preload = OCR_PRELOAD.lock().unwrap_or_else(PoisonError::into_inner);
+        // read only now: settings changed again during an earlier load are skipped
+        warm_up_ocr(&saved_ocr_options(&app));
+    })
+    .await
+    .map_err(|e| AppError::from(e.to_string()))
 }
 
 /// Explain a failed screen grab in the interface language, followed by its cause.
@@ -436,11 +562,15 @@ fn grab_monitor(
 }
 
 /// Cover the given monitor with the capture overlay and give it keyboard focus.
+///
+/// On macOS the overlay shows the grabbed display behind its page, so what the user selects is
+/// what was captured, even when a video goes on playing or a menu closes meanwhile.
 fn show_capture_window(
     app: &AppHandle,
     position: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
     scale_factor: f64,
+    #[cfg(target_os = "macos")] display_image: Option<macos::DisplayImage>,
 ) -> Result<(), AppError> {
     let window = app
         .get_webview_window(CAPTURE_WINDOW)
@@ -466,8 +596,13 @@ fn show_capture_window(
         // AppKit panels must be shown from the main thread
         let app_handle = app.clone();
         app.run_on_main_thread(move || match app_handle.get_webview_panel(CAPTURE_WINDOW) {
-            // become key to receive Escape without activating TextGO
-            Ok(panel) => panel.show_and_make_key(),
+            Ok(panel) => {
+                if let Some(image) = &display_image {
+                    macos::show_backdrop(&panel.content_view(), image);
+                }
+                // become key to receive Escape without activating TextGO
+                panel.show_and_make_key();
+            }
             Err(_) => error!("Capture panel not found"),
         })?;
     }
@@ -497,6 +632,8 @@ fn hide_capture_window(app: &AppHandle) {
             if let Ok(panel) = app_handle.get_webview_panel(CAPTURE_WINDOW) {
                 panel.hide();
             }
+            // release the grabbed display
+            macos::clear_backdrop();
         });
     }
     #[cfg(not(target_os = "macos"))]
@@ -538,6 +675,8 @@ pub fn cancel_capture(app: AppHandle) {
 }
 
 /// Pin the selected region (in overlay CSS pixels) and hand it to the main window for OCR.
+///
+/// `pixel_ratio` is the overlay's own `devicePixelRatio`.
 #[tauri::command]
 pub async fn finish_capture(
     app: AppHandle,
@@ -545,13 +684,18 @@ pub async fn finish_capture(
     y: f64,
     width: f64,
     height: f64,
+    pixel_ratio: f64,
 ) -> Result<(), AppError> {
     let session = CAPTURE_SESSION.lock()?.take();
-    let Some(session) = session else {
+    let Some(mut session) = session else {
         // the selection was already cancelled; make sure the overlay is gone too
         abort_capture(&app);
         return Err("No screen capture in progress".into());
     };
+    // CSS pixels are always points on macOS, whose scale the grabbed display already gave
+    if cfg!(target_os = "windows") {
+        session.set_pixel_ratio(pixel_ratio);
+    }
     let selection = session.clamp((x, y, width, height));
     if selection.2 < MIN_CAPTURE_SIZE || selection.3 < MIN_CAPTURE_SIZE {
         abort_capture(&app);
@@ -574,36 +718,84 @@ async fn pin_selection(
     session: CaptureSession,
     selection: (f64, f64, f64, f64),
 ) -> Result<(), AppError> {
-    let started = Instant::now();
-    let (x, y, width, height) = selection;
-    let region = session.region(x, y, width, height);
+    let released = Instant::now();
+    let region = session.region(selection);
     let CaptureSession {
         shortcut,
         app_id,
+        grabbed,
+        overlay,
         focus,
         screen,
         ..
     } = session;
-    let image = tauri::async_runtime::spawn_blocking(move || {
-        let (width, height, rgba) = screen.crop_rgba(selection);
-        encode_png(width, height, &rgba, screen.icc_profile.as_deref())
+    // the whole screen is released once the selection is copied out of it
+    let (pixels, icc_profile) = tauri::async_runtime::spawn_blocking(move || {
+        Ok::<_, AppError>((screen.crop(selection)?, screen.icc_profile))
     })
     .await
     .map_err(|e| e.to_string())??;
+    let pixels = Arc::new(pixels);
     let capture_id = CAPTURE_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    *CAPTURED_IMAGE.lock()? = Some((capture_id, Arc::new(image)));
+
+    // when the main window will recognize the capture right away, start now instead of after
+    // the pin has painted and the main window has asked; engines that read pixels need not
+    // wait for the PNG either
+    let mut recognition = None;
+    let options = recognizes_on_release(app, &shortcut).then(|| saved_ocr_options(app));
+    if let Some(options) = &options {
+        if !OcrInput::needs_png(&options.engine) {
+            let input = OcrInput::Pixels(pixels.clone());
+            recognition = Some(start_recognition(capture_id, options, input));
+        }
+    }
+    let encoding = pixels.clone();
+    let png = tauri::async_runtime::spawn_blocking(move || {
+        let (width, height) = encoding.dimensions();
+        encode_png(width, height, encoding.as_raw(), icc_profile.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let png = Arc::new(png);
+    if let Some(options) = &options {
+        if recognition.is_none() {
+            let input = OcrInput::Png(png.clone());
+            recognition = Some(start_recognition(capture_id, options, input));
+        }
+    }
+
+    let timeline = CaptureTimeline {
+        size: pixels.dimensions(),
+        grabbed,
+        overlay,
+        released,
+        encoded: released.elapsed(),
+        painted: None,
+    };
+    let image = CapturedImage {
+        pixels,
+        png,
+        timeline,
+    };
+    *CAPTURED_IMAGE.lock()? = Some(Pinned {
+        id: capture_id,
+        image,
+        recognition,
+    });
 
     // show the pin below the overlay and wait until it has painted the image
     let (ready, painted) = tokio::sync::oneshot::channel();
     *PIN_READY.lock()? = Some((capture_id, ready));
     show_pin(app, capture_id, region, focus, app_id.clone())?;
-    if tokio::time::timeout(Duration::from_millis(PIN_READY_TIMEOUT_MS), painted)
-        .await
-        .is_err()
-    {
+    let painted = tokio::time::timeout(Duration::from_millis(PIN_READY_TIMEOUT_MS), painted).await;
+    if painted.is_err() {
         debug!("Pin did not report its image within {PIN_READY_TIMEOUT_MS} ms");
     }
-    debug!("Capture pinned in {:?}", started.elapsed());
+    if let Some(pinned) = CAPTURED_IMAGE.lock()?.as_mut() {
+        if pinned.id == capture_id && matches!(painted, Ok(Ok(()))) {
+            pinned.image.timeline.painted = Some(released.elapsed());
+        }
+    }
 
     // the user may already have closed the pin while waiting
     if !is_current_pin(capture_id) {
@@ -633,9 +825,27 @@ pub fn pin_image_ready(capture_id: u64) -> Result<(), AppError> {
 }
 
 /// Get the image of a pinned capture, refusing one that has been closed or replaced.
-pub fn captured_image(capture_id: u64) -> Result<Arc<Vec<u8>>, AppError> {
+pub(crate) fn captured_image(capture_id: u64) -> Result<CapturedImage, AppError> {
     match CAPTURED_IMAGE.lock()?.as_ref() {
-        Some((id, image)) if *id == capture_id => Ok(image.clone()),
+        Some(pinned) if pinned.id == capture_id => Ok(pinned.image.clone()),
+        _ => Err("This screenshot is no longer pinned".into()),
+    }
+}
+
+/// Get the image of a pinned capture, and the recognition started when it was released if that
+/// read it with the given options. The recognition is handed out once, so asking again, such
+/// as to retry after a failure, recognizes the capture anew.
+pub(crate) fn take_capture_recognition(
+    capture_id: u64,
+    options: &OcrOptions,
+) -> Result<(CapturedImage, Option<Recognition>), AppError> {
+    match CAPTURED_IMAGE.lock()?.as_mut() {
+        Some(pinned) if pinned.id == capture_id => {
+            let recognition = pinned
+                .recognition
+                .take_if(|recognition| recognition.reads_with(options));
+            Ok((pinned.image.clone(), recognition))
+        }
         _ => Err("This screenshot is no longer pinned".into()),
     }
 }
@@ -651,7 +861,7 @@ pub fn clear_captured_image() {
 #[tauri::command]
 pub fn get_captured_image(capture_id: u64) -> Result<tauri::ipc::Response, AppError> {
     Ok(tauri::ipc::Response::new(
-        captured_image(capture_id)?.to_vec(),
+        captured_image(capture_id)?.png.to_vec(),
     ))
 }
 
@@ -683,6 +893,13 @@ mod macos {
     use crate::error::AppError;
     use core_foundation::string::CFStringRef;
     use core_graphics::color_space::kCGColorSpaceSRGB;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{msg_send, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{
+        NSAutoresizingMaskOptions, NSView, NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
+    };
+    use std::cell::RefCell;
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -778,6 +995,70 @@ mod macos {
             // RGBA stored little-endian
             (false, true) => PixelLayout { r: 3, g: 2, b: 1 },
             (false, false) => PixelLayout { r: 0, g: 1, b: 2 },
+        }
+    }
+
+    /// A grabbed display, kept as the image that CoreGraphics returned.
+    pub struct DisplayImage(CGImageRef);
+
+    // CGImage is immutable and may be used from any thread
+    unsafe impl Send for DisplayImage {}
+
+    impl Drop for DisplayImage {
+        fn drop(&mut self) {
+            unsafe { CGImageRelease(self.0) };
+        }
+    }
+
+    thread_local! {
+        // view behind the overlay's page that shows the grabbed display; views belong to the
+        // main thread, so no other thread ever has one here
+        static BACKDROP: RefCell<Option<Retained<NSView>>> = const { RefCell::new(None) };
+    }
+
+    /// Show a grabbed display behind the transparent page of the overlay, given the overlay's
+    /// content view. Must be called on the main thread.
+    ///
+    /// The window server gets the image directly. Handing a 5K display to the page instead
+    /// takes it a quarter of a second or more to paint.
+    pub fn show_backdrop(content: &NSView, image: &DisplayImage) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        BACKDROP.with_borrow_mut(|backdrop| {
+            let view = backdrop.get_or_insert_with(|| {
+                let view = NSView::initWithFrame(NSView::alloc(mtm), content.bounds());
+                view.setAutoresizingMask(
+                    NSAutoresizingMaskOptions::ViewWidthSizable
+                        | NSAutoresizingMaskOptions::ViewHeightSizable,
+                );
+                view.setWantsLayer(true);
+                // the layer only ever shows the image set below
+                view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::Never);
+                content.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, None);
+                view
+            });
+            set_layer_contents(view, image.0);
+        });
+    }
+
+    /// Remove the grabbed display from the overlay. Must be called on the main thread.
+    pub fn clear_backdrop() {
+        BACKDROP.with_borrow(|backdrop| {
+            if let Some(view) = backdrop {
+                set_layer_contents(view, std::ptr::null_mut());
+            }
+        });
+    }
+
+    /// Set the image a layer-backed view shows, or none for a null image.
+    fn set_layer_contents(view: &NSView, image: CGImageRef) {
+        // SAFETY: `contents` takes a CGImage, which the layer retains, or nil
+        unsafe {
+            let layer: Option<Retained<AnyObject>> = msg_send![view, layer];
+            if let Some(layer) = layer {
+                let _: () = msg_send![&*layer, setContents: image.cast::<AnyObject>()];
+            }
         }
     }
 
@@ -906,6 +1187,7 @@ mod macos {
             if image.is_null() {
                 return Err("Failed to capture the screen".into());
             }
+            let display_image = DisplayImage(image);
             let width = CGImageGetWidth(image);
             let height = CGImageGetHeight(image);
             let stride = CGImageGetBytesPerRow(image);
@@ -925,7 +1207,6 @@ mod macos {
                     (Box::new(pixels), width * 4, PixelLayout::BGRA, profile)
                 }),
             };
-            CGImageRelease(image);
             let (data, stride, layout, icc_profile) =
                 grabbed.ok_or("Unsupported screen pixel format")?;
             if width == 0 || height == 0 {
@@ -945,6 +1226,7 @@ mod macos {
                     1.0
                 },
                 icc_profile,
+                display_image: Some(display_image),
             })
         }
     }
@@ -1121,7 +1403,6 @@ mod windows {
             stride: size.width as usize * 4,
             layout: PixelLayout::BGRA,
             data: Box::new(pixels),
-            // overlay CSS pixels are physical pixels divided by the monitor scale
             scale: scale_factor,
             // GDI returns the desktop as sRGB, which is how untagged images are shown
             icc_profile: None,
@@ -1132,6 +1413,32 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognition_starts_on_release_when_the_main_window_would_start_it_at_once() {
+        let shortcuts = serde_json::json!({
+            "Alt+A": { "mode": "quiet", "ocr": true },
+            "Alt+S": { "mode": "toolbar", "ocr": true }
+        });
+        let (on, off) = (serde_json::json!(true), serde_json::json!(false));
+        // Quick Mode always recognizes right away
+        assert!(recognizes_immediately(
+            Some(&shortcuts),
+            Some(&off),
+            "Alt+A"
+        ));
+        // Pin Mode does with "Recognize on Capture", which is on until it is turned off
+        assert!(recognizes_immediately(Some(&shortcuts), Some(&on), "Alt+S"));
+        assert!(recognizes_immediately(Some(&shortcuts), None, "Alt+S"));
+        assert!(!recognizes_immediately(
+            Some(&shortcuts),
+            Some(&off),
+            "Alt+S"
+        ));
+        // a shortcut missing from the settings is handled like one in Pin Mode
+        assert!(!recognizes_immediately(None, Some(&off), "Alt+D"));
+        assert!(recognizes_immediately(None, None, "Alt+D"));
+    }
 
     #[test]
     fn ocr_dialogs_are_exclusive_until_the_response_runs_or_is_dropped() {
@@ -1153,37 +1460,33 @@ mod tests {
     }
 
     #[test]
-    fn capture_region_maps_overlay_pixels_to_platform_coordinates() {
-        let position = PhysicalPosition::new(-2880, 400);
-        let region = to_capture_region(position, 2.0, (10.4, 20.0, 100.0, 50.6));
-        if cfg!(target_os = "macos") {
-            // logical points relative to the global display origin
-            assert_eq!(
-                region,
-                CaptureRegion {
-                    x: -1430,
-                    y: 220,
-                    width: 100,
-                    height: 51,
-                }
-            );
-        } else {
-            // physical pixels relative to the virtual screen origin
-            assert_eq!(
-                region,
-                CaptureRegion {
-                    x: -2859,
-                    y: 440,
-                    width: 200,
-                    height: 101,
-                }
-            );
-        }
+    fn capture_region_maps_overlay_pixels_to_placement_coordinates() {
+        let selection = (10.4, 20.0, 100.0, 50.6);
+        // logical points relative to the global display origin, as on macOS
+        assert_eq!(
+            to_capture_region((-1440.0, 200.0), 1.0, selection),
+            CaptureRegion {
+                x: -1430,
+                y: 220,
+                width: 100,
+                height: 51,
+            }
+        );
+        // physical pixels relative to the virtual screen origin, as on Windows
+        assert_eq!(
+            to_capture_region((-2880.0, 400.0), 2.0, selection),
+            CaptureRegion {
+                x: -2859,
+                y: 440,
+                width: 200,
+                height: 101,
+            }
+        );
     }
 
     #[test]
     fn capture_region_clamps_to_the_overlay_and_keeps_a_minimum_size() {
-        let region = to_capture_region(PhysicalPosition::new(0, 0), 1.0, (-5.0, -5.0, 5.0, 5.0));
+        let region = to_capture_region((0.0, 0.0), 1.0, (-5.0, -5.0, 5.0, 5.0));
         assert_eq!(region.x, 0);
         assert_eq!(region.y, 0);
         assert_eq!(region.width, 1);
@@ -1209,6 +1512,8 @@ mod tests {
             data: Box::new(data),
             scale,
             icc_profile: None,
+            #[cfg(target_os = "macos")]
+            display_image: None,
         }
     }
 
@@ -1230,6 +1535,55 @@ mod tests {
         let (width, height, rgba) = test_screen(1.0).crop_rgba((10.0, 10.0, 5.0, 5.0));
         assert_eq!((width, height), (1, 1));
         assert_eq!(rgba, [103, 1, 3, 255]);
+    }
+
+    fn test_session(scale_factor: f64) -> CaptureSession {
+        CaptureSession {
+            shortcut: String::new(),
+            app_id: String::new(),
+            grabbed: Duration::ZERO,
+            overlay: Duration::ZERO,
+            monitor_position: PhysicalPosition::new(0, 0),
+            scale_factor,
+            focus: None,
+            screen: test_screen(scale_factor),
+        }
+    }
+
+    #[test]
+    fn selections_follow_the_pixel_ratio_of_the_overlay_page() {
+        // a monitor scaled 125% with the text size at 160% shows two pixels per CSS pixel,
+        // so the 4x2 screen is an overlay of 2x1 CSS pixels
+        let mut session = test_session(1.25);
+        session.set_pixel_ratio(2.0);
+        let selection = session.clamp((1.0, 0.5, 50.0, 50.0));
+        assert_eq!(selection, (1.0, 0.5, 1.0, 0.5));
+        let (width, height, rgba) = session.screen.crop_rgba(selection);
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgba, [102, 1, 2, 255, 103, 1, 3, 255]);
+
+        // the monitor scale stands when the page reports nothing usable
+        for ratio in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut session = test_session(1.25);
+            session.set_pixel_ratio(ratio);
+            assert_eq!(session.screen.scale, 1.25);
+        }
+    }
+
+    #[test]
+    fn the_pin_has_exactly_the_size_of_its_image() {
+        // at 150%, halves are common, also on a monitor left of and above the primary one
+        let screen = test_screen(1.5);
+        for x in [0.0, 1.0] {
+            for width in [1.0, 5.0 / 3.0] {
+                let selection = (x, 0.0, width, 1.0);
+                let (crop_width, crop_height, _) = screen.crop_rgba(selection);
+                let region = to_capture_region((-1920.0, -1080.0), 1.5, selection);
+                assert_eq!((region.width, region.height), (crop_width, crop_height));
+                assert_eq!(region.x, -1920 + (x * 1.5_f64).round() as i32);
+                assert_eq!(region.y, -1080);
+            }
+        }
     }
 
     #[test]

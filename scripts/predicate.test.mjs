@@ -47,7 +47,9 @@ function fixture(predicates = [], onInvoke, realExecutor = false) {
     toolbarPositionOffsetY: { ready: Promise.resolve() },
     ocrAutoRecognize: { current: true, ready: Promise.resolve() },
     nodePath: { current: '/configured/node' },
-    denoPath: { current: '/configured/deno' }
+    denoPath: { current: '/configured/deno' },
+    // this fork adds selection context for AI requests
+    smartContext: { current: false, ready: Promise.resolve() }
   };
   const context = createContext({
     console: { debug() {}, warn() {}, error: (...args) => errors.push(args) },
@@ -63,6 +65,19 @@ function fixture(predicates = [], onInvoke, realExecutor = false) {
   const modules = new Map();
   const load = (id) => {
     if (id === '$lib/stores.svelte') return stores;
+    if (id === '$lib/context') {
+      return {
+        appName: (appId) =>
+          appId
+            ? String(appId)
+                .split(/[\\/]/)
+                .at(-1)
+                .replace(/\.exe$/i, '')
+            : ''
+      };
+    }
+    if (id === '$lib/icons') return { ModelContextProtocol: {} };
+    if (id === '@tauri-apps/plugin-os') return { type: () => 'windows' };
     if (id === '$lib/paraglide/messages' || id === './paraglide/messages') {
       return { m: new Proxy({}, { get: (_, key) => () => key }) };
     }

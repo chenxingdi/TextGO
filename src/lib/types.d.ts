@@ -158,6 +158,12 @@ export type SelectionContext = {
 };
 
 /**
+ * Why an action left no result: it failed, the application it may type into could not be focused,
+ * or it no longer exists.
+ */
+export type ActionFailure = { kind: 'failed'; detail: string } | { kind: 'unfocused' } | { kind: 'missing' };
+
+/**
  * Type of shortcut-triggered record.
  */
 export type Entry = {
@@ -195,6 +201,8 @@ export type Entry = {
   context?: SelectionContext;
   /** Whether the action template references the {{context}} variable. */
   contextVariable?: boolean;
+  /** What the popup says above the text of an action that left no result. */
+  failure?: { title: string; reason: string; detail: string };
 } & ChatOptions;
 
 /**
@@ -263,6 +271,11 @@ export type OcrLine = {
   width: number;
   height: number;
   angle: number;
+  /**
+   * What follows the line in the recognized text: a space or nothing within a row, tabs between table
+   * cells, and a line break after a row, with tabs for empty cells at the start of the next one.
+   */
+  separator: string;
 };
 
 /**
@@ -276,6 +289,8 @@ export type AnnotationTool = 'rectangle' | 'arrow' | 'brush';
 export type OcrResult = {
   text: string;
   lines: OcrLine[];
+  /** Whether the built-in engine read the capture because the system engine is unavailable. */
+  fallback?: boolean;
 };
 
 /**
